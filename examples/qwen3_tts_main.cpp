@@ -50,6 +50,11 @@ struct ModelJson {
     int decoder_chunk_frames = 325;
     int decoder_context_frames = 25;
     int sample_rate = 24000;
+    int talker_vocab_size = 3072;
+    int codec_suppress_begin = 2048;
+    int codec_eos_token_id = 2150;
+    int min_new_tokens = 2;
+    float repetition_penalty = 1.05f;
 };
 
 static bool read_text(const std::string& path, std::string& out)
@@ -65,8 +70,8 @@ static int env_int(const char* name, int fallback)
 {
     const char* p = std::getenv(name);
     if (!p || !p[0]) return fallback;
-    const int v = std::atoi(p);
-    return v > 0 ? v : fallback;
+    int value = 0;
+    return qwen3_tts_parse_positive_int(p, value) ? value : fallback;
 }
 
 static bool load_model_json(const std::string& path, ModelJson& cfg)
@@ -74,48 +79,64 @@ static bool load_model_json(const std::string& path, ModelJson& cfg)
     std::ifstream input(path);
     if (!input) return false;
 
-    nlohmann::json root;
     try
     {
+        nlohmann::json root;
         input >> root;
+        if (!root.is_object())
+        {
+            std::fprintf(stderr, "invalid model json %s: root must be an object\n", path.c_str());
+            return false;
+        }
+
+        const std::filesystem::path base = std::filesystem::absolute(path).parent_path();
+        auto asset = [&](const char* key) {
+            const std::string value = root.value(key, std::string());
+            if (value.empty()) return value;
+            const std::filesystem::path candidate(value);
+            return (candidate.is_absolute() ? candidate : base / candidate).lexically_normal().string();
+        };
+
+        cfg.front_weights_dir = asset("front_weights_dir");
+        cfg.decoder_param = asset("decoder_param");
+        cfg.decoder_bin = asset("decoder_bin");
+        cfg.talker_prefill_param = asset("talker_prefill_param");
+        cfg.talker_decode_param = asset("talker_decode_param");
+        cfg.talker_bin = asset("talker_bin");
+        cfg.codepred_body_dir = asset("codepred_body_dir");
+        cfg.codepred_kv_dir = asset("codepred_kv_dir");
+        cfg.codepred_weights_dir = asset("codepred_weights_dir");
+        cfg.tts_pad_embed = asset("tts_pad_embed");
+        cfg.prefill_embed = asset("prefill_embed");
+        cfg.prefill_mask = asset("prefill_mask");
+        cfg.prefill_cos = asset("prefill_cos");
+        cfg.prefill_sin = asset("prefill_sin");
+        cfg.tokenizer = asset("tokenizer");
+        cfg.text_embed_param = asset("text_embed_param");
+        cfg.text_embed_bin = asset("text_embed_bin");
+        cfg.codec_embed_param = asset("codec_embed_param");
+        cfg.codec_embed_bin = asset("codec_embed_bin");
+        cfg.decoder_chunk_frames = root.value("decoder_chunk_frames", 325);
+        cfg.decoder_context_frames = root.value("decoder_context_frames", 25);
+        cfg.sample_rate = root.value("sample_rate", 24000);
+        cfg.talker_vocab_size = root.value("talker_vocab_size", 3072);
+        cfg.codec_suppress_begin = root.value("codec_suppress_begin", 2048);
+        cfg.codec_eos_token_id = root.value("codec_eos_token_id", 2150);
+        cfg.min_new_tokens = root.value("min_new_tokens", 2);
+        cfg.repetition_penalty = root.value("repetition_penalty", 1.05f);
     }
     catch (const nlohmann::json::exception& e)
     {
         std::fprintf(stderr, "invalid model json %s: %s\n", path.c_str(), e.what());
         return false;
     }
-
-    const std::filesystem::path base = std::filesystem::absolute(path).parent_path();
-    auto asset = [&](const char* key) {
-        const std::string value = root.value(key, std::string());
-        if (value.empty()) return value;
-        const std::filesystem::path candidate(value);
-        return (candidate.is_absolute() ? candidate : base / candidate).lexically_normal().string();
-    };
-
-    cfg.front_weights_dir = asset("front_weights_dir");
-    cfg.decoder_param = asset("decoder_param");
-    cfg.decoder_bin = asset("decoder_bin");
-    cfg.talker_prefill_param = asset("talker_prefill_param");
-    cfg.talker_decode_param = asset("talker_decode_param");
-    cfg.talker_bin = asset("talker_bin");
-    cfg.codepred_body_dir = asset("codepred_body_dir");
-    cfg.codepred_kv_dir = asset("codepred_kv_dir");
-    cfg.codepred_weights_dir = asset("codepred_weights_dir");
-    cfg.tts_pad_embed = asset("tts_pad_embed");
-    cfg.prefill_embed = asset("prefill_embed");
-    cfg.prefill_mask = asset("prefill_mask");
-    cfg.prefill_cos = asset("prefill_cos");
-    cfg.prefill_sin = asset("prefill_sin");
-    cfg.tokenizer = asset("tokenizer");
-    cfg.text_embed_param = asset("text_embed_param");
-    cfg.text_embed_bin = asset("text_embed_bin");
-    cfg.codec_embed_param = asset("codec_embed_param");
-    cfg.codec_embed_bin = asset("codec_embed_bin");
-    cfg.decoder_chunk_frames = root.value("decoder_chunk_frames", 325);
-    cfg.decoder_context_frames = root.value("decoder_context_frames", 25);
-    cfg.sample_rate = root.value("sample_rate", 24000);
-    return !cfg.front_weights_dir.empty() && !cfg.decoder_param.empty() && !cfg.talker_prefill_param.empty();
+    return !cfg.front_weights_dir.empty() && !cfg.decoder_param.empty() && !cfg.talker_prefill_param.empty() &&
+           cfg.decoder_chunk_frames > 0 && cfg.decoder_context_frames >= 0 &&
+           cfg.decoder_context_frames <= cfg.decoder_chunk_frames && cfg.sample_rate > 0 &&
+           cfg.talker_vocab_size == 3072 && cfg.codec_suppress_begin >= 0 &&
+           cfg.codec_suppress_begin <= cfg.talker_vocab_size && cfg.codec_eos_token_id >= 0 &&
+           cfg.codec_eos_token_id < cfg.talker_vocab_size && cfg.min_new_tokens >= 0 &&
+           cfg.repetition_penalty > 0.0f;
 }
 
 static bool write_codes(const std::string& path, const std::vector<int32_t>& data)
@@ -124,6 +145,15 @@ static bool write_codes(const std::string& path, const std::vector<int32_t>& dat
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) return false;
     ofs.write((const char*)data.data(), (std::streamsize)(data.size() * sizeof(int32_t)));
+    return (bool)ofs;
+}
+
+static bool write_float32(const std::string& path, const std::vector<float>& data)
+{
+    if (path.empty() || path == "-") return true;
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    ofs.write((const char*)data.data(), (std::streamsize)(data.size() * sizeof(float)));
     return (bool)ofs;
 }
 
@@ -159,9 +189,7 @@ static bool write_wav16(const std::string& path, const std::vector<float>& wav, 
     put_u32(ofs, data_bytes);
     for (float x : wav)
     {
-        x = std::max(-1.0f, std::min(1.0f, x));
-        const int v = (int)(x * 32767.0f);
-        put_u16(ofs, (uint16_t)(int16_t)std::max(-32768, std::min(32767, v)));
+        put_u16(ofs, (uint16_t)qwen3_tts_float_to_pcm16(x));
     }
     return (bool)ofs;
 }
@@ -170,6 +198,7 @@ struct CliArgs {
     std::string model;
     std::string out_wav;
     std::string out_codes = "-";
+    std::string out_float;
     std::string text;
     std::string text_file;
     std::string speaker = "Vivian";
@@ -179,6 +208,9 @@ struct CliArgs {
     bool use_vulkan = false;
     bool legacy = false;
     bool show_help = false;
+    bool direct_text_set = false;
+    bool text_file_set = false;
+    bool frontend_requested = false;
 };
 
 static bool is_model_json_path(const std::string& path)
@@ -197,13 +229,13 @@ static void print_usage(const char* argv0)
 {
     std::fprintf(stderr,
                  "Usage:\n"
-                 "  %s --model <model_dir|model.json> --frames <n> --out <out.wav> [--codes <out_i32|->] [--threads <n>] [--vulkan]\n"
+                 "  %s --model <model_dir|model.json> --frames <n> --out <out.wav> [--codes <out_i32|->] [--float-out <out_f32|->] [--threads <n>] [--vulkan]\n"
                  "  %s <model.json> <frames> <out.wav> <out_codes_i32|-> <threads> <use_vulkan>\n"
                  "\n"
                  "Staged frontend options accepted for ncnn_llm-style CLI compatibility:\n"
                  "  --text <text> --text-file <utf8.txt> --speaker <name> --language <name>\n"
                  "If model.json includes tokenizer/text_embed/codec_embed frontend nets, --text uses the C++ CustomVoice frontend.\n"
-                 "Otherwise the runtime uses the precomputed prefill assets from model.json.\n",
+                 "When no frontend option is supplied, the runtime may use precomputed prefill assets from model.json.\n",
                  argv0, argv0);
 }
 
@@ -213,10 +245,18 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
     {
         args.legacy = true;
         args.model = argv[1];
-        args.frames = std::atoi(argv[2]);
+        if (!qwen3_tts_parse_positive_int(argv[2], args.frames))
+        {
+            std::fprintf(stderr, "invalid positive integer for frames: %s\n", argv[2]);
+            return false;
+        }
         args.out_wav = argv[3];
         args.out_codes = argv[4];
-        args.threads = std::max(1, std::atoi(argv[5]));
+        if (!qwen3_tts_parse_positive_int(argv[5], args.threads))
+        {
+            std::fprintf(stderr, "invalid positive integer for threads: %s\n", argv[5]);
+            return false;
+        }
         args.use_vulkan = std::atoi(argv[6]) != 0;
         return true;
     }
@@ -243,7 +283,11 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
         {
             const char* v = need_value("--frames");
             if (!v) return false;
-            args.frames = std::atoi(v);
+            if (!qwen3_tts_parse_positive_int(v, args.frames))
+            {
+                std::fprintf(stderr, "invalid positive integer for --frames: %s\n", v);
+                return false;
+            }
         }
         else if (a == "--out")
         {
@@ -257,11 +301,21 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
             if (!v) return false;
             args.out_codes = v;
         }
+        else if (a == "--float-out")
+        {
+            const char* v = need_value("--float-out");
+            if (!v) return false;
+            args.out_float = v;
+        }
         else if (a == "--threads")
         {
             const char* v = need_value("--threads");
             if (!v) return false;
-            args.threads = std::max(1, std::atoi(v));
+            if (!qwen3_tts_parse_positive_int(v, args.threads))
+            {
+                std::fprintf(stderr, "invalid positive integer for --threads: %s\n", v);
+                return false;
+            }
         }
         else if (a == "--vulkan")
         {
@@ -276,24 +330,30 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
             const char* v = need_value("--text");
             if (!v) return false;
             args.text = v;
+            args.direct_text_set = true;
+            args.frontend_requested = true;
         }
         else if (a == "--text-file")
         {
             const char* v = need_value("--text-file");
             if (!v) return false;
             args.text_file = v;
+            args.text_file_set = true;
+            args.frontend_requested = true;
         }
         else if (a == "--speaker")
         {
             const char* v = need_value("--speaker");
             if (!v) return false;
             args.speaker = v;
+            args.frontend_requested = true;
         }
         else if (a == "--language")
         {
             const char* v = need_value("--language");
             if (!v) return false;
             args.language = v;
+            args.frontend_requested = true;
         }
         else if (a == "-h" || a == "--help")
         {
@@ -307,7 +367,12 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
         }
     }
 
-    return !args.model.empty() && !args.out_wav.empty() && args.frames > 0;
+    if (args.direct_text_set && args.text_file_set)
+    {
+        std::fprintf(stderr, "--text and --text-file are mutually exclusive\n");
+        return false;
+    }
+    return !args.model.empty() && !args.out_wav.empty() && args.frames > 0 && args.threads > 0;
 }
 
 int main(int argc, char** argv)
@@ -346,6 +411,20 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "failed to read text file %s\n", cli.text_file.c_str());
         return 1;
     }
+    if (cli.frontend_requested && cli.text.empty())
+    {
+        std::fprintf(stderr, "text input must not be empty when frontend options are requested\n");
+        return 2;
+    }
+    const bool frontend_available = !cfg.tokenizer.empty() && !cfg.text_embed_param.empty() &&
+                                    !cfg.text_embed_bin.empty() && !cfg.codec_embed_param.empty() &&
+                                    !cfg.codec_embed_bin.empty();
+    if (cli.frontend_requested && !frontend_available)
+    {
+        std::fprintf(stderr,
+                     "model.json has no complete CustomVoice frontend; refusing to replace requested text with precomputed prompt assets\n");
+        return 1;
+    }
     if (cli.frames > cfg.decoder_chunk_frames)
     {
         std::fprintf(stderr,
@@ -359,14 +438,28 @@ int main(int argc, char** argv)
 
     Qwen3TTSNcnn::Options opt;
     opt.num_threads = cli.threads;
+#ifdef NCNN_LLM_STRICT_PARITY
+    opt.decoder_num_threads = cli.threads;
+#else
     opt.decoder_num_threads = env_int("QWEN3_TTS_DECODER_THREADS", 0);
+#endif
     opt.use_vulkan = cli.use_vulkan;
     opt.codepred_use_vulkan = cli.use_vulkan;
+#ifdef NCNN_LLM_STRICT_PARITY
+    opt.codepred_use_vulkan = false;
+    opt.codepred_use_fp16 = false;
+#else
     if (env_int("QWEN3_TTS_CODEPRED_CPU", 0) > 0) opt.codepred_use_vulkan = false;
     opt.codepred_use_fp16 = env_int("QWEN3_TTS_CODEPRED_FP16", 0) > 0;
     opt.codepred_fp16_mode = env_int("QWEN3_TTS_CODEPRED_FP16_MODE", 0);
+#endif
     opt.decoder_chunk_frames = cfg.decoder_chunk_frames;
     opt.decoder_context_frames = cfg.decoder_context_frames;
+    opt.generation.vocab_size = cfg.talker_vocab_size;
+    opt.generation.suppress_begin = cfg.codec_suppress_begin;
+    opt.generation.eos_token_id = cfg.codec_eos_token_id;
+    opt.generation.min_new_tokens = cfg.min_new_tokens;
+    opt.generation.repetition_penalty = cfg.repetition_penalty;
 
     const double construct_t0 = prof ? now_ms() : 0.0;
     Qwen3TTSNcnn tts(cfg.front_weights_dir, cfg.decoder_param, cfg.decoder_bin, opt);
@@ -387,19 +480,22 @@ int main(int argc, char** argv)
 
     const int frames = cli.frames;
     std::vector<int32_t> codes;
-    if (!cli.text.empty() && !cfg.tokenizer.empty() && !cfg.text_embed_param.empty() && !cfg.codec_embed_param.empty())
+    if (cli.frontend_requested)
     {
         const double frontend_t0 = prof ? now_ms() : 0.0;
-        Qwen3TTSFrontend frontend;
-        Qwen3TTSFrontendFiles ff;
-        ff.tokenizer = cfg.tokenizer;
-        ff.text_embed_param = cfg.text_embed_param;
-        ff.text_embed_bin = cfg.text_embed_bin;
-        ff.codec_embed_param = cfg.codec_embed_param;
-        ff.codec_embed_bin = cfg.codec_embed_bin;
-        if (!frontend.load(ff, cli.threads, cli.use_vulkan)) return 1;
-        ncnn::Mat prompt = frontend.build_customvoice_prompt(cli.text, cli.language, cli.speaker);
-        if (prompt.empty()) return 1;
+        ncnn::Mat prompt;
+        {
+            Qwen3TTSFrontend frontend;
+            Qwen3TTSFrontendFiles ff;
+            ff.tokenizer = cfg.tokenizer;
+            ff.text_embed_param = cfg.text_embed_param;
+            ff.text_embed_bin = cfg.text_embed_bin;
+            ff.codec_embed_param = cfg.codec_embed_param;
+            ff.codec_embed_bin = cfg.codec_embed_bin;
+            if (!frontend.load(ff, cli.threads, cli.use_vulkan)) return 1;
+            prompt = frontend.build_customvoice_prompt(cli.text, cli.language, cli.speaker);
+            if (prompt.empty()) return 1;
+        }
         if (prof) std::fprintf(stderr, "[qwen3_tts_profile] frontend_load_build_ms=%.3f\n", now_ms() - frontend_t0);
         std::printf("frontend prompt_len=%d text=\"%s\" speaker=%s language=%s\n",
                     prompt.h, cli.text.c_str(), cli.speaker.c_str(), cli.language.c_str());
@@ -409,25 +505,24 @@ int main(int argc, char** argv)
     }
     else
     {
-        if (!cli.text.empty())
-        {
-            std::fprintf(stderr,
-                         "warning: --text/--speaker/--language were passed, but model.json has no frontend nets; "
-                         "using precomputed prefill assets from %s\n",
-                         model_json.c_str());
-        }
         const double gen_t0 = prof ? now_ms() : 0.0;
         codes = tts.generate_codes(cfg.prefill_embed, cfg.prefill_mask, cfg.prefill_cos, cfg.prefill_sin, frames);
         if (prof) std::fprintf(stderr, "[qwen3_tts_profile] generate_codes_ms=%.3f\n", now_ms() - gen_t0);
     }
-    if (codes.empty() || !write_codes(cli.out_codes, codes)) return 1;
+    if (codes.empty() || codes.size() % Qwen3TTSNcnn::codebooks != 0 || !write_codes(cli.out_codes, codes)) return 1;
+    const int generated_frames = static_cast<int>(codes.size() / Qwen3TTSNcnn::codebooks);
+
+    const double release_t0 = prof ? now_ms() : 0.0;
+    tts.unload_talker();
+    if (prof) std::fprintf(stderr, "[qwen3_tts_profile] release_generation_models_ms=%.3f\n", now_ms() - release_t0);
 
     const double wav_t0 = prof ? now_ms() : 0.0;
-    std::vector<float> wav = tts.codes_to_wav(codes, frames, 0, frames);
+    std::vector<float> wav = tts.codes_to_wav(codes, generated_frames, 0, generated_frames);
     if (prof) std::fprintf(stderr, "[qwen3_tts_profile] codes_to_wav_ms=%.3f\n", now_ms() - wav_t0);
-    if (wav.empty() || !write_wav16(cli.out_wav, wav, cfg.sample_rate)) return 1;
+    if (wav.empty() || !write_float32(cli.out_float, wav) || !write_wav16(cli.out_wav, wav, cfg.sample_rate)) return 1;
     if (prof) std::fprintf(stderr, "[qwen3_tts_profile] total_ms=%.3f\n", now_ms() - total_t0);
 
-    std::printf("generated frames=%d wav_samples=%zu sample_rate=%d out=%s\n", frames, wav.size(), cfg.sample_rate, cli.out_wav.c_str());
+    std::printf("generated frames=%d max_frames=%d wav_samples=%zu sample_rate=%d out=%s\n",
+                generated_frames, frames, wav.size(), cfg.sample_rate, cli.out_wav.c_str());
     return 0;
 }

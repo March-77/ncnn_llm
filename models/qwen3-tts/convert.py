@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +17,8 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 EXPORT = HERE / "export"
+PINNED_SOURCE_REVISION = "022e286b98fbec7e1e916cb940cdf532cd9f488e"
+PINNED_MODEL_REVISION = "85e237c12c027371202489a0ec509ded67b5e4b5"
 
 
 def run(*args: object, cwd: Path | None = None) -> None:
@@ -28,6 +33,102 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def prepare_directory(path: Path, *, resume: bool, label: str) -> None:
+    if path.exists() and not path.is_dir():
+        raise NotADirectoryError(path)
+    if not resume and path.exists() and any(path.iterdir()):
+        raise FileExistsError(f"{label} directory is not empty: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def verify_manifest(root: Path, manifest_path: Path) -> list[dict[str, object]]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    results = []
+    for entry in manifest["files"]:
+        path = root / entry["path"]
+        actual_size = path.stat().st_size if path.is_file() else None
+        actual_hash = sha256(path) if path.is_file() else None
+        results.append({
+            "path": entry["path"],
+            "expected_size": int(entry["size"]),
+            "actual_size": actual_size,
+            "expected_sha256": entry["sha256"],
+            "actual_sha256": actual_hash,
+            "ok": actual_size == int(entry["size"]) and actual_hash == entry["sha256"],
+        })
+    failures = [item for item in results if not item["ok"]]
+    if failures:
+        raise RuntimeError(
+            f"manifest verification failed for {len(failures)} files under {root}: "
+            f"{[item['path'] for item in failures[:8]]}"
+        )
+    return results
+
+
+def compare_expected_assets(output: Path, manifest_path: Path) -> dict[str, object]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    expected = {entry["path"]: entry for entry in manifest["files"]}
+    actual_paths = {
+        path.relative_to(output).as_posix()
+        for path in output.rglob("*")
+        if path.is_file() and path.name != "conversion.json"
+    }
+    symlinks = sorted(
+        path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_symlink()
+    )
+    missing = sorted(set(expected) - actual_paths)
+    unexpected = sorted(actual_paths - set(expected))
+    mismatched = []
+    for relative in sorted(set(expected) & actual_paths):
+        path = output / relative
+        entry = expected[relative]
+        actual_size = path.stat().st_size
+        actual_hash = sha256(path)
+        if actual_size != int(entry["size"]) or actual_hash != entry["sha256"]:
+            mismatched.append({
+                "path": relative,
+                "expected_size": int(entry["size"]),
+                "actual_size": actual_size,
+                "expected_sha256": entry["sha256"],
+                "actual_sha256": actual_hash,
+            })
+    return {
+        "manifest": str(manifest_path),
+        "manifest_sha256": sha256(manifest_path),
+        "expected_count": len(expected),
+        "actual_count": len(actual_paths),
+        "missing": missing,
+        "unexpected": unexpected,
+        "mismatched": mismatched,
+        "symlinks": symlinks,
+        "passed": not (missing or unexpected or mismatched or symlinks),
+    }
+
+
+def pnnx_provenance(pnnx_path: Path) -> dict[str, object]:
+    wrapper = pnnx_path.resolve()
+    result: dict[str, object] = {
+        "package_version": importlib.metadata.version("pnnx"),
+        "wrapper": {
+            "path": str(wrapper),
+            "size": wrapper.stat().st_size,
+            "sha256": sha256(wrapper),
+        },
+    }
+    spec = importlib.util.find_spec("pnnx")
+    if spec is not None and spec.origin is not None:
+        package_dir = Path(spec.origin).resolve().parent
+        candidates = [package_dir / "pnnx", package_dir / "pnnx.exe"]
+        actual = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if actual is not None:
+            result["executable"] = {
+                "path": str(actual),
+                "size": actual.stat().st_size,
+                "sha256": sha256(actual),
+            }
+    return result
 
 
 def pnnx(pnnx_exe: Path, pt: Path, *options: str) -> tuple[Path, Path]:
@@ -54,7 +155,7 @@ def validate_native_ncnn_param(path: Path) -> None:
         raise RuntimeError(f"{path.name} contains unsupported runtime layers: {sorted(set(unsupported))}")
 
 
-def write_receipt(output: Path, checkpoint: Path, args: argparse.Namespace) -> None:
+def write_receipt(output: Path, checkpoint: Path, args: argparse.Namespace) -> bool:
     files = []
     for path in sorted(item for item in output.rglob("*") if item.is_file()):
         if path.name == "conversion.json":
@@ -66,8 +167,17 @@ def write_receipt(output: Path, checkpoint: Path, args: argparse.Namespace) -> N
         })
     receipt = {
         "schema_version": 1,
+        "argv": sys.argv,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "source_revision": PINNED_SOURCE_REVISION,
+        "model_revision": PINNED_MODEL_REVISION,
         "checkpoint": str(checkpoint),
-        "pnnx": str(args.pnnx),
+        "checkpoint_manifest": {
+            "path": str(args.checkpoint_manifest),
+            "sha256": sha256(args.checkpoint_manifest),
+        },
+        "pnnx": pnnx_provenance(args.pnnx),
         "device": args.device,
         "test_case": {
             "frames": args.frames,
@@ -75,12 +185,21 @@ def write_receipt(output: Path, checkpoint: Path, args: argparse.Namespace) -> N
             "language": args.language,
             "speaker": args.speaker,
         },
+        "scripts": [
+            {
+                "path": path.relative_to(HERE).as_posix(),
+                "sha256": sha256(path),
+            }
+            for path in [Path(__file__).resolve(), *sorted(EXPORT.glob("*.py"))]
+        ],
         "files": files,
+        "expected_assets": compare_expected_assets(output, args.expected_assets),
     }
     (output / "conversion.json").write_text(
         json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print(json.dumps(receipt, indent=2, ensure_ascii=False))
+    return bool(receipt["expected_assets"]["passed"])
 
 
 def locate_speech_tokenizer_weights(checkpoint: Path) -> Path:
@@ -100,6 +219,13 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--pnnx", type=Path, required=True)
+    parser.add_argument("--checkpoint-manifest", type=Path, default=HERE / "checkpoint.json")
+    parser.add_argument(
+        "--expected-assets",
+        type=Path,
+        default=HERE / "conversion-assets-cpu.json",
+        help="Closed SHA-256 manifest for the selected conversion environment",
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--frames", type=int, default=25)
     parser.add_argument("--text", default="Hello, welcome to Qwen text to speech.")
@@ -120,40 +246,56 @@ def main() -> int:
     checkpoint = args.checkpoint.resolve()
     output = args.output.resolve()
     work = args.work.resolve()
+    args.pnnx = args.pnnx.resolve()
+    args.checkpoint_manifest = args.checkpoint_manifest.resolve()
+    args.expected_assets = args.expected_assets.resolve()
+    if args.frames < 1:
+        raise ValueError("--frames must be at least 1")
     if not args.pnnx.is_file():
         raise FileNotFoundError(args.pnnx)
+    if not args.checkpoint_manifest.is_file():
+        raise FileNotFoundError(args.checkpoint_manifest)
+    if not args.expected_assets.is_file():
+        raise FileNotFoundError(args.expected_assets)
     if not (checkpoint / "config.json").is_file():
         raise FileNotFoundError(checkpoint / "config.json")
-    output.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
+    verify_manifest(checkpoint, args.checkpoint_manifest)
+    prepare_directory(output, resume=args.resume or args.receipt_only, label="output")
+    prepare_directory(work, resume=args.resume or args.receipt_only, label="work")
     if args.receipt_only:
         if not (output / "model.json").is_file():
             raise FileNotFoundError(output / "model.json")
-        write_receipt(output, checkpoint, args)
+        if not write_receipt(output, checkpoint, args):
+            raise RuntimeError("converted package does not match the pinned expected assets")
         return 0
 
     reference = work / "reference"
-    prefix = f"talker_loop_{args.frames}f"
-    codes_npy = reference / f"{prefix}_codes_ref.npy"
-    codes_bin = reference / f"{prefix}_codes_ref_i32.bin"
+    codes_npy = reference / "talker_codes_i32.npy"
+    codes_bin = reference / "talker_codes_i32.bin"
     reference_files = (
         codes_npy,
         codes_bin,
-        reference / f"{prefix}_wav_ref_f32.bin",
-        reference / f"{prefix}_meta.json",
+        reference / "waveform_f32.bin",
+        reference / "metadata.json",
     )
     if not args.resume or not all(path.is_file() for path in reference_files):
+        if reference.exists() and any(reference.iterdir()):
+            raise RuntimeError(
+                f"incomplete non-empty official reference directory: {reference}; "
+                "remove it before resuming"
+            )
         run(
             sys.executable,
-            EXPORT / "export_qwen3_tts_long_ref.py",
+            EXPORT / "export_qwen3_tts_official_kv_ref.py",
             "--model", checkpoint,
+            "--revision", PINNED_MODEL_REVISION,
             "--out-dir", reference,
             "--frames", args.frames,
             "--text", args.text,
             "--language", args.language,
             "--speaker", args.speaker,
-            "--device", args.device,
-            "--prefix", prefix,
+            "--device", "cpu",
+            "--threads", "1",
         )
     else:
         print("[resume] reference", flush=True)
@@ -187,7 +329,12 @@ def main() -> int:
             talker / "talker_simple_rope_s22.pt",
             f"inputshape=[1,{seq_len},1024]f32,[1,1,{seq_len},{seq_len}]f32,[1,{seq_len},128]f32,[1,{seq_len},128]f32",
         )
-        run(sys.executable, EXPORT / "add_ncnn_sdpa_kvcache.py", prefill_param)
+        run(
+            sys.executable,
+            EXPORT / "add_ncnn_sdpa_kvcache.py",
+            prefill_param,
+            "--expected-sdpa", "28",
+        )
         dynamic_prefill = talker / "talker_prefill_dynamic_kv.ncnn.param"
         run(
             sys.executable,
@@ -195,13 +342,22 @@ def main() -> int:
             prefill_param,
             dynamic_prefill,
             "--seq-len", seq_len,
+            "--expected-gemm", "197",
+            "--expected-reshape", "112",
         )
+        validate_native_ncnn_param(dynamic_prefill)
         decode_param, decode_bin = pnnx(
             args.pnnx,
             talker / "talker_simple_rope_decode_s1.pt",
             "inputshape=[1,1,1024]f32,[1,1,1,1]f32,[1,1,128]f32,[1,1,128]f32",
         )
-        run(sys.executable, EXPORT / "add_ncnn_sdpa_kvcache.py", decode_param)
+        run(
+            sys.executable,
+            EXPORT / "add_ncnn_sdpa_kvcache.py",
+            decode_param,
+            "--expected-sdpa", "28",
+        )
+        validate_native_ncnn_param(decode_param)
         if sha256(prefill_bin) != sha256(decode_bin):
             raise RuntimeError("talker prefill/decode weights are not identical")
         copy(dynamic_prefill, talker_outputs[0])
@@ -265,6 +421,7 @@ def main() -> int:
         "--dtype", "float32",
     )
     decoder_param, decoder_bin = pnnx(args.pnnx, decoder_pt, "inputshape=[1,325,1024]f32")
+    validate_native_ncnn_param(decoder_param)
     copy(decoder_param, output / "decoder" / "speech_decoder_from_hidden_s325.ncnn.param")
     copy(decoder_bin, output / "decoder" / "speech_decoder_from_hidden_s325.ncnn.bin")
 
@@ -288,6 +445,8 @@ def main() -> int:
         "talker_codec_embed.ncnn.param", "talker_codec_embed.ncnn.bin",
     ):
         copy(frontend / name, output / "talker" / name)
+    validate_native_ncnn_param(output / "talker" / "talker_text_embed.ncnn.param")
+    validate_native_ncnn_param(output / "talker" / "talker_codec_embed.ncnn.param")
     run(
         sys.executable,
         EXPORT / "export_qwen3_tts_tokenizer_txt.py",
@@ -316,12 +475,18 @@ def main() -> int:
         "decoder_context_frames": 25,
         "sample_rate": 24000,
         "samples_per_frame": 1920,
+        "talker_vocab_size": 3072,
+        "codec_suppress_begin": 2048,
+        "codec_eos_token_id": 2150,
+        "min_new_tokens": 2,
+        "repetition_penalty": 1.05,
         "fp16": False,
     }
     (output / "model.json").write_text(
         json.dumps(model_json, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    write_receipt(output, checkpoint, args)
+    if not write_receipt(output, checkpoint, args):
+        raise RuntimeError("converted package does not match the pinned expected assets")
     return 0
 
 

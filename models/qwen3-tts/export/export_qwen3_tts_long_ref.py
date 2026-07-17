@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Full-recompute diagnostic; not a KV-cache conformance reference.
+
+Use ``export_qwen3_tts_official_kv_ref.py`` for acceptance evidence. This
+legacy tool intentionally feeds the complete growing sequence into Talker on
+every frame, so its floating-point reduction order differs from the official
+GenerationMixin/DynamicCache path and from the C++ incremental runtime.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -96,6 +103,7 @@ def main():
     wav.tofile(out_dir / f"{prefix}_wav_ref_f32.bin")
 
     meta = {
+        "reference_semantics": "full-recompute-diagnostic-only",
         "frames": args.frames,
         "codes_shape": list(codes_np.shape),
         "wav_shape": list(wav.shape),

@@ -105,6 +105,16 @@ static void configure_net_options(ncnn::Net& net, const Qwen3TTSNcnn::Options& o
 {
     net.opt.num_threads = std::max(1, opt.num_threads);
     net.opt.use_vulkan_compute = opt.use_vulkan;
+    // Several shape-specialized graphs intentionally reuse the same large
+    // weight file.  Let ncnn reference those immutable pages directly instead
+    // of allocating one private copy per Net instance.
+    net.opt.use_mapped_model_loading = true;
+#ifdef NCNN_LLM_STRICT_PARITY
+    net.opt.use_packing_layout = false;
+    net.opt.use_fp16_packed = false;
+    net.opt.use_fp16_storage = false;
+    net.opt.use_fp16_arithmetic = false;
+#else
     const char* packing = std::getenv("QWEN3_TTS_PACKING");
     net.opt.use_packing_layout = packing && packing[0] && packing[0] != '0';
     const char* fp16 = std::getenv("QWEN3_TTS_FP16");
@@ -112,6 +122,8 @@ static void configure_net_options(ncnn::Net& net, const Qwen3TTSNcnn::Options& o
     net.opt.use_fp16_packed = use_fp16;
     net.opt.use_fp16_storage = use_fp16;
     net.opt.use_fp16_arithmetic = use_fp16;
+#endif
+    net.opt.use_bf16_storage = false;
 }
 
 static void configure_codepred_net_options(ncnn::Net& net, const Qwen3TTSNcnn::Options& opt)
@@ -536,6 +548,32 @@ bool Qwen3TTSNcnn::load_talker(const TalkerFiles& files)
     return true;
 }
 
+void Qwen3TTSNcnn::unload_talker()
+{
+    talker_ok_ = false;
+    talker_prefill_net_.reset();
+    talker_decode_net_.reset();
+    codepred_body_nets_.clear();
+    codepred_kv_prefill_net_.reset();
+    codepred_kv_decode_nets_.clear();
+    codepred_kv_shared_prefill_body_net_.reset();
+    codepred_kv_shared_decode_body_net_.reset();
+    codepred_kv_shared_head_nets_.clear();
+    codepred_kv_shared_ok_ = false;
+    codepred_kv_ok_ = false;
+
+    std::vector<std::shared_ptr<ncnn::Net>>().swap(codepred_body_nets_);
+    std::vector<std::shared_ptr<ncnn::Net>>().swap(codepred_kv_decode_nets_);
+    std::vector<std::shared_ptr<ncnn::Net>>().swap(codepred_kv_shared_head_nets_);
+    std::vector<ncnn::Mat>().swap(codepred_masks_);
+    std::vector<ncnn::Mat>().swap(codepred_positions_);
+    std::vector<float>().swap(talker_codec_embedding_);
+    std::vector<std::vector<float>>().swap(codepred_heads_);
+    std::vector<std::vector<float>>().swap(codepred_embs_);
+    std::vector<float>().swap(tts_pad_embed_);
+    talker_files_ = TalkerFiles();
+}
+
 static std::vector<int32_t> run_code_predictor_runtime(const std::string& body_dir,
                                                        const std::vector<std::shared_ptr<ncnn::Net>>& body_nets,
                                                        const std::vector<ncnn::Mat>& masks,
@@ -809,7 +847,11 @@ std::vector<float> Qwen3TTSNcnn::codes_to_hidden(const std::vector<int32_t>& cod
     constexpr int emb = 256;
     constexpr int h = 512;
     constexpr int ksize = 3;
-    (void)vocab;
+    if (!ok_ || !qwen3_tts_codes_request_is_valid(
+                    codes.data(), codes.size(), frames, codebooks, vocab))
+    {
+        return {};
+    }
 
     std::vector<float> quant((size_t)frames * h);
 #pragma omp parallel for num_threads(opt_.num_threads)
@@ -913,10 +955,22 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
     std::vector<int32_t> generated;
     generated.reserve((size_t)frames * codebooks);
     ncnn::Mat hidden_last;
-    int main_code = argmax_mat(logits.row_range(prefill_len - 1, 1), 3072);
+    std::vector<int32_t> generated_main_codes;
+    generated_main_codes.reserve(frames);
+    int main_code = qwen3_tts_select_main_code_greedy(
+        (const float*)logits.row_range(prefill_len - 1, 1).data,
+        3072,
+        generated_main_codes,
+        opt_.generation);
+    if (main_code < 0) return {};
 
     for (int frame = 0; frame < frames; frame++)
     {
+        // Hugging Face stops before calling the model with EOS. Consequently
+        // the EOS token has no remaining 15 codebooks and is not part of the
+        // waveform code tensor returned by the official wrapper.
+        if (main_code == opt_.generation.eos_token_id) break;
+
         if (frame == 0)
         {
             hidden_last = prefill_hidden.row_range(prefill_len - 1, 1).clone();
@@ -953,6 +1007,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
         if (rest.size() != 15) return {};
         generated.push_back(main_code);
         for (int32_t t : rest) generated.push_back(t);
+        generated_main_codes.push_back(main_code);
 
         if (frame + 1 >= frames) break;
 
@@ -1003,7 +1058,12 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
             }
         }
         hidden_last = decode_hidden.clone();
-        main_code = argmax_mat(decode_logits, 3072);
+        main_code = qwen3_tts_select_main_code_greedy(
+            (const float*)decode_logits.data,
+            3072,
+            generated_main_codes,
+            opt_.generation);
+        if (main_code < 0) return {};
     }
 
     if (prof)
@@ -1063,10 +1123,19 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
     std::vector<int32_t> generated;
     generated.reserve((size_t)frames * codebooks);
     ncnn::Mat hidden_last;
-    int main_code = argmax_mat(logits.row_range(prefill_len - 1, 1), 3072);
+    std::vector<int32_t> generated_main_codes;
+    generated_main_codes.reserve(frames);
+    int main_code = qwen3_tts_select_main_code_greedy(
+        (const float*)logits.row_range(prefill_len - 1, 1).data,
+        3072,
+        generated_main_codes,
+        opt_.generation);
+    if (main_code < 0) return {};
 
     for (int frame = 0; frame < frames; frame++)
     {
+        if (main_code == opt_.generation.eos_token_id) break;
+
         if (frame == 0)
         {
             hidden_last = prefill_hidden.row_range(prefill_len - 1, 1).clone();
@@ -1103,6 +1172,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
         if (rest.size() != 15) return {};
         generated.push_back(main_code);
         for (int32_t t : rest) generated.push_back(t);
+        generated_main_codes.push_back(main_code);
 
         if (frame + 1 >= frames) break;
 
@@ -1153,7 +1223,12 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
             }
         }
         hidden_last = decode_hidden.clone();
-        main_code = argmax_mat(decode_logits, 3072);
+        main_code = qwen3_tts_select_main_code_greedy(
+            (const float*)decode_logits.data,
+            3072,
+            generated_main_codes,
+            opt_.generation);
+        if (main_code < 0) return {};
     }
 
     if (prof)
@@ -1178,9 +1253,9 @@ std::vector<float> Qwen3TTSNcnn::decode_hidden_chunk(const std::vector<float>& h
                                                      int context_frames,
                                                      int current_frames) const
 {
-    if (!ok_ || context_frames < 0 || current_frames <= 0 ||
-        context_frames + current_frames > opt_.decoder_chunk_frames ||
-        hidden_frames < context_frames + current_frames)
+    if (!ok_ || !qwen3_tts_decoder_chunk_request_is_valid(
+                    hidden_frames, context_frames, current_frames, opt_.decoder_chunk_frames) ||
+        !qwen3_tts_hidden_request_is_valid(hidden.size(), hidden_frames, hidden_dim))
     {
         return {};
     }

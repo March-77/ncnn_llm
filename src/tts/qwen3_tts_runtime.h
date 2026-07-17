@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "net.h"
+#include "qwen3_tts_generation.h"
 
 class Qwen3TTSNcnn {
 public:
@@ -18,6 +19,7 @@ public:
         int codepred_fp16_mode = 0;
         int decoder_chunk_frames = 325;
         int decoder_context_frames = 25;
+        Qwen3TTSGenerationConfig generation;
     };
 
     struct TalkerFiles {
@@ -39,6 +41,7 @@ public:
     bool talker_ok() const { return talker_ok_; }
 
     bool load_talker(const TalkerFiles& files);
+    void unload_talker();
 
     std::vector<int32_t> generate_codes(const std::string& prefill_embed,
                                         const std::string& prefill_mask,
