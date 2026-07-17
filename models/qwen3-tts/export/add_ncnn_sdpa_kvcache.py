@@ -12,12 +12,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("param")
     ap.add_argument("--backup-suffix", default=".nokv")
+    ap.add_argument("--expected-sdpa", type=int, required=True)
     args = ap.parse_args()
     path = Path(args.param)
     raw = path.read_text(encoding="utf-8")
     lines = raw.splitlines()
     if not lines or lines[0].strip() != "7767517":
         raise SystemExit(f"not an ncnn param: {path}")
+    if "cache_k0" in raw or "out_cache_k0" in raw:
+        raise SystemExit(f"param already contains KV-cache blobs: {path}")
+    original_sdpa = sum(
+        1 for line in lines[2:] if line.split(maxsplit=1)[:1] == ["SDPA"]
+    )
+    if original_sdpa != args.expected_sdpa:
+        raise SystemExit(
+            f"expected {args.expected_sdpa} SDPA layers in {path}, found {original_sdpa}"
+        )
     backup = path.with_name(path.name + args.backup_suffix)
     if not backup.exists():
         backup.write_text(raw, encoding="utf-8")
@@ -61,6 +71,10 @@ def main():
     cache_blobs = []
     for i in range(sdpa_i):
         cache_blobs += [f"cache_k{i}", f"cache_v{i}"]
+    if sdpa_i != args.expected_sdpa:
+        raise SystemExit(
+            f"internal SDPA rewrite mismatch: expected {args.expected_sdpa}, rewrote {sdpa_i}"
+        )
     out.insert(insert_idx + 1, "%-24s %-24s 0 %d %s" % ("Input", "kv_cache", len(cache_blobs), " ".join(cache_blobs)))
     layer_lines = [line for line in out if line.strip()]
     new_lines = [lines[0], f"{len(layer_lines)} {sum(noutputs(line) for line in layer_lines)}"] + out

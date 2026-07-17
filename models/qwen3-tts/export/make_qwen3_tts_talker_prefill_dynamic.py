@@ -26,6 +26,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seq-len", type=int, required=True)
+    parser.add_argument("--expected-gemm", type=int, default=197)
+    parser.add_argument("--expected-reshape", type=int, default=112)
     return parser.parse_args()
 
 
@@ -103,8 +105,14 @@ def main() -> int:
     print(f"wrote {args.output}")
     print(f"Gemm constantM rewritten: {gemm_changed}")
     print(f"Reshape seq dims rewritten: {reshape_changed}")
-    if gemm_changed != 197 or reshape_changed != 112:
-        print("warning: counts differ from the known Qwen3-TTS-0.6B talker prefill graph")
+    if gemm_changed != args.expected_gemm or reshape_changed != args.expected_reshape:
+        print(
+            "rewrite counts differ from the pinned Qwen3-TTS-0.6B graph: "
+            f"Gemm expected={args.expected_gemm} actual={gemm_changed}; "
+            f"Reshape expected={args.expected_reshape} actual={reshape_changed}"
+        )
+        args.output.unlink(missing_ok=True)
+        return 3
     return 0
 
 

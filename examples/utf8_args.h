@@ -24,9 +24,10 @@ inline std::vector<std::string> get_utf8_args(int argc, char** argv) {
     if (wargv) {
         for (int i = 0; i < wargc; i++) {
             int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-            std::string s(n > 0 ? n - 1 : 0, '\0');
-            if (n > 1) {
-                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
+            std::string s(n > 0 ? n : 0, '\0');
+            if (n > 0) {
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+                if (!s.empty() && s.back() == '\0') s.pop_back();
             }
             args.push_back(std::move(s));
         }

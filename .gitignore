@@ -1,8 +1,9 @@
 /assets/
-/assets/
+/.DS_Store
 /.vscode/
 /.xmake/
 /build/
+/artifacts/
 /.cache/
 /dist/
 *.receipt.json

@@ -13,6 +13,12 @@ import urllib.request
 import zipfile
 
 
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdefABCDEF" for character in value
+    )
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -23,8 +29,23 @@ def sha256(path: Path) -> str:
 
 def load_manifest(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1 or not isinstance(data.get("files"), list):
+    if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("files"), list):
         raise ValueError("asset manifest must use schema_version 1 and contain files[]")
+    seen: set[str] = set()
+    for index, item in enumerate(data["files"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"asset manifest files[{index}] must be an object")
+        relative = item.get("path")
+        if not isinstance(relative, str) or not relative:
+            raise ValueError(f"asset manifest files[{index}].path must be a non-empty string")
+        if relative in seen:
+            raise ValueError(f"duplicate asset path: {relative}")
+        seen.add(relative)
+        if not _is_sha256(item.get("sha256")):
+            raise ValueError(f"asset manifest has invalid SHA-256 for {relative}")
+        size = item.get("size")
+        if size is not None and (not isinstance(size, int) or isinstance(size, bool) or size < 0):
+            raise ValueError(f"asset manifest has invalid size for {relative}")
     return data
 
 
@@ -36,23 +57,50 @@ def safe_path(root: Path, relative: str) -> Path:
     return target
 
 
+def has_symlink_component(root: Path, relative: str) -> bool:
+    current = root.resolve()
+    for component in Path(relative).parts:
+        current = current / component
+        if current.is_symlink():
+            return True
+    return False
+
+
 def verify(manifest: dict, root: Path) -> list[dict]:
     results = []
     for item in manifest["files"]:
         target = safe_path(root, item["path"])
+        symlink = has_symlink_component(root, item["path"])
         exists = target.is_file()
         size = target.stat().st_size if exists else None
         digest = sha256(target) if exists else None
         expected_hash = item["sha256"].lower()
         expected_size = item.get("size")
-        ok = exists and digest == expected_hash and (
+        ok = exists and not symlink and digest == expected_hash and (
             expected_size is None or size == expected_size
         )
         results.append({
             "path": item["path"], "exists": exists, "size": size,
-            "sha256": digest, "ok": ok,
+            "sha256": digest, "symlink": symlink, "ok": ok,
         })
     return results
+
+
+def snapshot(root: Path, *, exclude: set[str] | None = None) -> list[dict]:
+    excluded = exclude or set()
+    files = []
+    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        relative = path.relative_to(root).as_posix()
+        if relative in excluded:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"refusing to snapshot symlink: {relative}")
+        files.append({
+            "path": relative,
+            "size": path.stat().st_size,
+            "sha256": sha256(path),
+        })
+    return files
 
 
 def download(manifest: dict, root: Path) -> None:
@@ -112,7 +160,28 @@ def main() -> int:
         command.add_argument("--root", type=Path, required=True)
         if name == "package":
             command.add_argument("--output", type=Path, required=True)
+    create = subparsers.add_parser("snapshot")
+    create.add_argument("--root", type=Path, required=True)
+    create.add_argument("--output", type=Path, required=True)
+    create.add_argument("--model", required=True)
+    create.add_argument("--source", required=True)
+    create.add_argument("--exclude", action="append", default=["conversion.json"])
     args = parser.parse_args()
+    if args.command == "snapshot":
+        manifest = {
+            "schema_version": 1,
+            "model": args.model,
+            "source": args.source,
+            "files": snapshot(args.root, exclude=set(args.exclude)),
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps({
+            "manifest": str(args.output),
+            "files": len(manifest["files"]),
+            "sha256": sha256(args.output),
+        }, indent=2, ensure_ascii=False))
+        return 0
     manifest = load_manifest(args.manifest)
     if args.command == "download":
         download(manifest, args.root)

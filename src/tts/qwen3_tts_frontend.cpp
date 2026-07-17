@@ -46,6 +46,7 @@ bool Qwen3TTSFrontend::load(const Qwen3TTSFrontendFiles& files, int num_threads,
     {
         net->opt.num_threads = std::max(1, num_threads);
         net->opt.use_vulkan_compute = use_vulkan;
+        net->opt.use_mapped_model_loading = true;
         net->opt.use_packing_layout = false;
         net->opt.use_fp16_packed = false;
         net->opt.use_fp16_storage = false;
