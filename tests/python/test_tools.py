@@ -31,6 +31,14 @@ qwen_compare = importlib.util.module_from_spec(qwen_compare_spec)
 assert qwen_compare_spec.loader
 qwen_compare_spec.loader.exec_module(qwen_compare)
 
+checkpoint_spec = importlib.util.spec_from_file_location(
+    "qwen3_tts_checkpoint",
+    ROOT / "models" / "qwen3-tts" / "download_checkpoint.py",
+)
+checkpoint = importlib.util.module_from_spec(checkpoint_spec)
+assert checkpoint_spec.loader
+checkpoint_spec.loader.exec_module(checkpoint)
+
 
 class ToolTests(unittest.TestCase):
     def test_asset_verification_and_reproducible_package(self):
@@ -90,6 +98,44 @@ class ToolTests(unittest.TestCase):
             ):
                 assets._download_once("https://example.invalid/weights.bin", partial, 5)
             self.assertEqual(partial.read_bytes(), b"fresh")
+
+    def test_checkpoint_verification_is_revision_and_hash_pinned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = root / "weights.bin"
+            payload.write_bytes(b"official-checkpoint")
+            manifest = {
+                "schema_version": 1,
+                "model_id": "owner/model",
+                "revision": "0123456789abcdef",
+                "files": [
+                    {
+                        "path": "weights.bin",
+                        "size": payload.stat().st_size,
+                        "sha256": checkpoint.sha256(payload),
+                    }
+                ],
+            }
+            self.assertTrue(checkpoint.verify(manifest, root)[0]["ok"])
+            payload.write_bytes(b"tampered-checkpoint")
+            self.assertFalse(checkpoint.verify(manifest, root)[0]["ok"])
+
+    def test_checkpoint_rejects_moving_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest_path = Path(directory) / "checkpoint.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "model_id": "owner/model",
+                        "revision": "main",
+                        "files": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                checkpoint.load_checkpoint(manifest_path)
 
     def test_text_and_token_exactness(self):
         with tempfile.TemporaryDirectory() as directory:
