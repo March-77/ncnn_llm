@@ -2,10 +2,10 @@
 
 > GitHub Discussion draft for [Tencent/ncnn#6791](https://github.com/Tencent/ncnn/issues/6791).
 >
-> Before publishing, replace `REPOSITORY_URL` and `CI_RUN_URL` with the public
-> fork and the successful Windows/Linux workflow run.
+> Before publishing, replace `CI_RUN_URL` with the successful Windows/Linux
+> workflow run.
 
-Repository: `REPOSITORY_URL`
+Repository: <https://github.com/soso23412/ncnn_llm>
 
 CI: `CI_RUN_URL`
 
