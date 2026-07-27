@@ -39,6 +39,7 @@ The project started from **nihui's** experimental ncnn `kvcache` work and expand
 - Qwen VL image input support
 - GLM-OCR image-to-text example
 - NLLB translation example
+- Qwen3-TTS CustomVoice text-to-speech runtime and reproducible converter
 - Text and multimodal embedding APIs
 - BPE and Unigram tokenizer support
 - CMake and xmake builds with Linux/Windows CI
@@ -55,6 +56,7 @@ The project started from **nihui's** experimental ncnn `kvcache` work and expand
 | OCR | GLM-OCR | Supported | OCR |
 | OCR | HunyuanOCR | Supported | OCR |
 | ASR | Qwen3 ASR | Supported | ASR |
+| TTS | Qwen3-TTS 12Hz 0.6B CustomVoice | Experimental | C++/ncnn synthesis; strict 2-frame parity fixture |
 | Translation | NLLB | Supported | Translation |
 | Embedding | Jina-Embeddings-v5-Text-Nano | Supported | 768-dim text embeddings |
 | Embedding | Jina-CLIP-v2 | Supported | 1024-dim text + image embeddings |
@@ -110,6 +112,24 @@ assets/
     ├── *.ncnn.bin
     └── tokenizer files
 ```
+
+The Qwen3-TTS package is downloaded and verified from its dedicated manifest:
+
+```bash
+python tools/model_assets.py download \
+  --manifest models/qwen3-tts/assets.json \
+  --root assets/qwen3-tts
+
+build/qwen3_tts_main \
+  --model assets/qwen3-tts/model.json \
+  --text "Hello, welcome to Qwen text to speech." \
+  --speaker Ryan --language English --frames 25 \
+  --out output.wav --codes output-codes-i32.bin
+```
+
+Conversion, provenance and parity limitations are documented in
+[`models/qwen3-tts/README.md`](models/qwen3-tts/README.md) and
+[`docs/parity-contract.md`](docs/parity-contract.md).
 
 ## CLI Chat
 
