@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "codes": {
+    "reference_count": 1024,
+    "actual_count": 1024,
+    "codebooks": 16,
+    "complete_reference_frames": 64,
+    "complete_actual_frames": 64,
+    "exact": true,
+    "exact_prefix_codes": 1024,
+    "exact_prefix_frames": 64,
+    "first_divergence": null,
+    "mismatches_by_codebook": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "reference_sha256": "5d999eaa2763b2325479b37d574367ff09ef9ce0562959b18c3ff50477eb3dd3",
+    "ncnn_sha256": "5d999eaa2763b2325479b37d574367ff09ef9ce0562959b18c3ff50477eb3dd3"
+  },
+  "audio": null,
+  "passed": true
+}

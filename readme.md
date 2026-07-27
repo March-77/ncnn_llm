@@ -56,7 +56,7 @@ The project started from **nihui's** experimental ncnn `kvcache` work and expand
 | OCR | GLM-OCR | Supported | OCR |
 | OCR | HunyuanOCR | Supported | OCR |
 | ASR | Qwen3 ASR | Supported | ASR |
-| TTS | Qwen3-TTS 12Hz 0.6B CustomVoice | Experimental | C++/ncnn synthesis; strict 2-frame parity fixture |
+| TTS | Qwen3-TTS 12Hz 0.6B CustomVoice | Experimental | C++/ncnn synthesis; strict 25-frame CPU-reference parity |
 | Translation | NLLB | Supported | Translation |
 | Embedding | Jina-Embeddings-v5-Text-Nano | Supported | 768-dim text embeddings |
 | Embedding | Jina-CLIP-v2 | Supported | 1024-dim text + image embeddings |

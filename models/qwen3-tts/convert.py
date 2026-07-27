@@ -69,6 +69,12 @@ def write_receipt(output: Path, checkpoint: Path, args: argparse.Namespace) -> N
         "checkpoint": str(checkpoint),
         "pnnx": str(args.pnnx),
         "device": args.device,
+        "reference": {
+            "device": args.device,
+            "dtype": "float32",
+            "attention_implementation": "eager",
+            "generation": "greedy",
+        },
         "test_case": {
             "frames": args.frames,
             "text": args.text,
@@ -94,13 +100,36 @@ def locate_speech_tokenizer_weights(checkpoint: Path) -> Path:
     raise FileNotFoundError("speech tokenizer model.safetensors was not found")
 
 
+def load_talker_contract(checkpoint: Path) -> tuple[int, int]:
+    config_path = checkpoint / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(config_path)
+    checkpoint_config = json.loads(config_path.read_text(encoding="utf-8"))
+    talker_config = checkpoint_config.get("talker_config", {})
+    codec_eos_token_id = int(talker_config.get("codec_eos_token_id", -1))
+    num_code_groups = int(talker_config.get("num_code_groups", -1))
+    if num_code_groups != 16:
+        raise RuntimeError(
+            f"unsupported talker num_code_groups={num_code_groups}; expected 16"
+        )
+    if not 0 <= codec_eos_token_id < 3072:
+        raise RuntimeError(
+            f"invalid talker codec_eos_token_id={codec_eos_token_id}"
+        )
+    return codec_eos_token_id, num_code_groups
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--pnnx", type=Path, required=True)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="PyTorch export/reference device; CPU is the canonical strict-parity backend.",
+    )
     parser.add_argument("--frames", type=int, default=25)
     parser.add_argument("--text", default="Hello, welcome to Qwen text to speech.")
     parser.add_argument("--language", default="English")
@@ -122,8 +151,7 @@ def main() -> int:
     work = args.work.resolve()
     if not args.pnnx.is_file():
         raise FileNotFoundError(args.pnnx)
-    if not (checkpoint / "config.json").is_file():
-        raise FileNotFoundError(checkpoint / "config.json")
+    codec_eos_token_id, num_code_groups = load_talker_contract(checkpoint)
     output.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     if args.receipt_only:
@@ -158,7 +186,13 @@ def main() -> int:
     else:
         print("[resume] reference", flush=True)
     first_frame = work / "first_frame_codes_i32.bin"
-    first_frame.write_bytes(codes_bin.read_bytes()[: 16 * 4])
+    reference_codes = codes_bin.read_bytes()
+    first_frame_bytes = num_code_groups * 4
+    if len(reference_codes) < first_frame_bytes:
+        raise RuntimeError(
+            "reference generation did not produce one complete codec frame"
+        )
+    first_frame.write_bytes(reference_codes[:first_frame_bytes])
 
     talker = work / "talker"
     talker_outputs = (
@@ -316,6 +350,7 @@ def main() -> int:
         "decoder_context_frames": 25,
         "sample_rate": 24000,
         "samples_per_frame": 1920,
+        "codec_eos_token_id": codec_eos_token_id,
         "fp16": False,
     }
     (output / "model.json").write_text(

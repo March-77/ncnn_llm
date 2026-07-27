@@ -39,6 +39,14 @@ checkpoint = importlib.util.module_from_spec(checkpoint_spec)
 assert checkpoint_spec.loader
 checkpoint_spec.loader.exec_module(checkpoint)
 
+convert_spec = importlib.util.spec_from_file_location(
+    "qwen3_tts_convert",
+    ROOT / "models" / "qwen3-tts" / "convert.py",
+)
+qwen_convert = importlib.util.module_from_spec(convert_spec)
+assert convert_spec.loader
+convert_spec.loader.exec_module(qwen_convert)
+
 
 class ToolTests(unittest.TestCase):
     def test_asset_verification_and_reproducible_package(self):
@@ -191,6 +199,36 @@ class ToolTests(unittest.TestCase):
         result = qwen_compare.code_result(tuple(range(32)), tuple(range(16)), codebooks=16)
         self.assertEqual(result["first_divergence"]["frame"], 1)
         self.assertIsNone(result["first_divergence"]["actual"])
+
+    def test_qwen_25_frame_cpu_fixture_is_exact(self):
+        data = ROOT / "models" / "qwen3-tts" / "testdata"
+        reference = qwen_compare.read_i32(
+            data / "pytorch-cpu-exact-25f-codes-i32.bin"
+        )
+        actual = qwen_compare.read_i32(
+            data / "ncnn-windows-exact-25f-codes-i32.bin"
+        )
+        result = qwen_compare.code_result(reference, actual, codebooks=16)
+        self.assertTrue(result["exact"])
+        self.assertEqual(result["exact_prefix_frames"], 25)
+        self.assertIsNone(result["first_divergence"])
+
+    def test_qwen_converter_reads_and_validates_talker_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {
+                "talker_config": {
+                    "codec_eos_token_id": 2150,
+                    "num_code_groups": 16,
+                }
+            }
+            (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            self.assertEqual(qwen_convert.load_talker_contract(root), (2150, 16))
+
+            config["talker_config"]["num_code_groups"] = 15
+            (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "num_code_groups=15"):
+                qwen_convert.load_talker_contract(root)
 
 
 if __name__ == "__main__":
