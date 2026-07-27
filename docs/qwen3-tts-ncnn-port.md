@@ -2,12 +2,9 @@
 
 > GitHub Discussion draft for [Tencent/ncnn#6791](https://github.com/Tencent/ncnn/issues/6791).
 >
-> Before publishing, replace `CI_RUN_URL` with the successful Windows/Linux
-> workflow run.
-
 Repository: <https://github.com/soso23412/ncnn_llm>
 
-CI: `CI_RUN_URL`
+CI: <https://github.com/soso23412/ncnn_llm/actions/runs/30239106471>
 
 ## Result
 
