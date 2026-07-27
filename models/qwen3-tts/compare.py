@@ -32,37 +32,101 @@ def read_pcm16(path: Path) -> tuple[int, int, tuple[int, ...]]:
     return sample_rate, frames, struct.unpack(f"<{frames}h", data)
 
 
+def code_result(
+    reference: tuple[int, ...],
+    actual: tuple[int, ...],
+    codebooks: int,
+) -> dict:
+    if codebooks <= 0:
+        raise ValueError("codebooks must be positive")
+
+    compared = min(len(reference), len(actual))
+    first_mismatch = next(
+        (index for index in range(compared) if reference[index] != actual[index]),
+        None,
+    )
+    if first_mismatch is None and len(reference) != len(actual):
+        first_mismatch = compared
+
+    mismatch_counts = [0] * codebooks
+    for index in range(compared):
+        if reference[index] != actual[index]:
+            mismatch_counts[index % codebooks] += 1
+
+    divergence = None
+    if first_mismatch is not None:
+        divergence = {
+            "flat_index": first_mismatch,
+            "frame": first_mismatch // codebooks,
+            "codebook": first_mismatch % codebooks,
+            "reference": (
+                reference[first_mismatch]
+                if first_mismatch < len(reference)
+                else None
+            ),
+            "actual": (
+                actual[first_mismatch]
+                if first_mismatch < len(actual)
+                else None
+            ),
+        }
+
+    return {
+        "reference_count": len(reference),
+        "actual_count": len(actual),
+        "codebooks": codebooks,
+        "complete_reference_frames": len(reference) // codebooks,
+        "complete_actual_frames": len(actual) // codebooks,
+        "exact": reference == actual,
+        "exact_prefix_codes": first_mismatch if first_mismatch is not None else compared,
+        "exact_prefix_frames": (
+            first_mismatch // codebooks if first_mismatch is not None else compared // codebooks
+        ),
+        "first_divergence": divergence,
+        "mismatches_by_codebook": mismatch_counts,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--reference-codes", type=Path, required=True)
-    parser.add_argument("--reference-wav", type=Path, required=True)
+    parser.add_argument("--reference-wav", type=Path)
     parser.add_argument("--ncnn-codes", type=Path, required=True)
-    parser.add_argument("--ncnn-wav", type=Path, required=True)
+    parser.add_argument("--ncnn-wav", type=Path)
     parser.add_argument("--max-pcm-lsb", type=int, default=1)
+    parser.add_argument("--codebooks", type=int, default=16)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.max_pcm_lsb < 0:
+        parser.error("--max-pcm-lsb must be non-negative")
+    if args.codebooks <= 0:
+        parser.error("--codebooks must be positive")
+    if bool(args.reference_wav) != bool(args.ncnn_wav):
+        parser.error("--reference-wav and --ncnn-wav must be provided together")
 
     reference_codes = read_i32(args.reference_codes)
     ncnn_codes = read_i32(args.ncnn_codes)
-    reference_rate, reference_frames, reference_pcm = read_pcm16(args.reference_wav)
-    ncnn_rate, ncnn_frames, ncnn_pcm = read_pcm16(args.ncnn_wav)
-    if len(reference_pcm) != len(ncnn_pcm):
-        max_lsb = None
-        equal_samples = 0
-    else:
-        differences = [abs(a - b) for a, b in zip(reference_pcm, ncnn_pcm)]
-        max_lsb = max(differences, default=0)
-        equal_samples = sum(value == 0 for value in differences)
-
-    report = {
-        "schema_version": 1,
-        "codes": {
-            "count": len(ncnn_codes),
-            "exact": reference_codes == ncnn_codes,
-            "reference_sha256": sha256(args.reference_codes),
-            "ncnn_sha256": sha256(args.ncnn_codes),
-        },
-        "audio": {
+    if len(reference_codes) % args.codebooks:
+        raise ValueError(
+            f"reference code count is not divisible by {args.codebooks}"
+        )
+    if len(ncnn_codes) % args.codebooks:
+        raise ValueError(
+            f"ncnn code count is not divisible by {args.codebooks}"
+        )
+    codes = code_result(reference_codes, ncnn_codes, args.codebooks)
+    audio = None
+    if args.reference_wav and args.ncnn_wav:
+        reference_rate, reference_frames, reference_pcm = read_pcm16(args.reference_wav)
+        ncnn_rate, ncnn_frames, ncnn_pcm = read_pcm16(args.ncnn_wav)
+        if len(reference_pcm) != len(ncnn_pcm):
+            max_lsb = None
+            equal_samples = 0
+        else:
+            differences = [abs(a - b) for a, b in zip(reference_pcm, ncnn_pcm)]
+            max_lsb = max(differences, default=0)
+            equal_samples = sum(value == 0 for value in differences)
+        audio = {
             "sample_rate": ncnn_rate,
             "samples": ncnn_frames,
             "shape_equal": (reference_rate, reference_frames) == (ncnn_rate, ncnn_frames),
@@ -71,13 +135,27 @@ def main() -> int:
             "equal_samples": equal_samples,
             "reference_sha256": sha256(args.reference_wav),
             "ncnn_sha256": sha256(args.ncnn_wav),
+        }
+
+    report = {
+        "schema_version": 1,
+        "codes": {
+            **codes,
+            "reference_sha256": sha256(args.reference_codes),
+            "ncnn_sha256": sha256(args.ncnn_codes),
         },
+        "audio": audio,
     }
     report["passed"] = bool(
         report["codes"]["exact"]
-        and report["audio"]["shape_equal"]
-        and max_lsb is not None
-        and max_lsb <= args.max_pcm_lsb
+        and (
+            audio is None
+            or (
+                audio["shape_equal"]
+                and audio["max_pcm_lsb"] is not None
+                and audio["max_pcm_lsb"] <= args.max_pcm_lsb
+            )
+        )
     )
     rendered = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     print(rendered, end="")

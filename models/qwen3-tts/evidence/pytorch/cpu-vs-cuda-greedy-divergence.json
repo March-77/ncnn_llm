@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "model": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+  "revision": "85e237c12c027371202489a0ec509ded67b5e4b5",
+  "source_revision": "022e286b98fbec7e1e916cb940cdf532cd9f488e",
+  "torch": "2.11.0",
+  "dtype": "float32",
+  "attention_implementation": "eager",
+  "generation": "greedy",
+  "prompt": "Hello, welcome to Qwen text to speech.",
+  "speaker": "Ryan",
+  "language": "English",
+  "first_divergence": {
+    "flat_index": 107,
+    "frame": 6,
+    "codebook": 11,
+    "cpu": {
+      "token": 1628,
+      "top_ids": [1628, 646, 315, 1014, 676],
+      "top_logits": [
+        18.72510528564453,
+        18.7061767578125,
+        18.70079803466797,
+        18.473182678222656,
+        18.413501739501953
+      ],
+      "margin": 0.01892852783203125
+    },
+    "cuda": {
+      "token": 315,
+      "top_ids": [315, 1628, 646, 1014, 676],
+      "top_logits": [
+        18.722328186035156,
+        18.715938568115234,
+        18.707950592041016,
+        18.480161666870117,
+        18.40399932861328
+      ],
+      "margin": 0.006389617919921875
+    }
+  },
+  "conclusion": "The PyTorch reference device is part of the test vector. CPU is the canonical cross-platform strict-parity reference."
+}

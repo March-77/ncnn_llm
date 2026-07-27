@@ -4,6 +4,7 @@
 /.xmake/
 /build/
 /.cache/
+/.venv/
 /dist/
 *.receipt.json
 __pycache__/

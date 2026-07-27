@@ -25,7 +25,7 @@ python models/qwen3-tts/convert.py \
   --output /path/to/qwen3-tts-ncnn \
   --work /path/to/qwen3-tts-work \
   --pnnx /path/to/pnnx \
-  --device cuda:0 --frames 25
+  --device cpu --frames 25
 ```
 
 Use `--resume` after an interrupted conversion.  The converter supplies
@@ -49,7 +49,11 @@ build/qwen3_tts_main \
 The same command was executed with native WSL/Linux and native Windows builds.
 Both platforms produced byte-identical ncnn WAV and code files.
 
-## Strict parity fixture
+`--device cpu` is intentional: the reference backend is part of the test
+vector. CUDA can be used for conversion experiments, but its greedy result must
+be labeled separately.
+
+## Strict parity fixtures
 
 The committed fixture uses two 12 Hz frames, the English prompt in
 `testdata/prompt.txt`, speaker `Ryan`, and greedy generation.  All 32 generated
@@ -66,10 +70,42 @@ python models/qwen3-tts/compare.py \
   --ncnn-wav models/qwen3-tts/testdata/ncnn-wsl-exact-2f.wav
 ```
 
-The 25-frame stress run is retained in the evidence logs.  It is not presented
-as strict parity: autoregressive floating-point differences first change a
-greedy branch at frame 6.  The two-frame fixture is the pinned exact regression
-case required for review, while longer synthesis remains fully functional.
+A retained 25-frame CPU reference now covers 400 autoregressive audio codes and
+48,000 PCM16 samples. Native Windows ncnn matches all 400 codes exactly; the
+decoded waveform differs by at most one PCM LSB, with 47,859 samples identical.
+The machine-readable report is
+`evidence/windows/compare-cpu-25f.json`.
+
+The retained long-sequence code fixtures also match exactly at 64 frames
+(1,024 codes) and 128 frames (2,048 codes). These are explicitly forced
+post-EOS, codes-only numerical stress tests; reproduce them with
+`--codes-only --ignore-eos`. Their reports are
+`evidence/windows/compare-cpu-64f-codes.json` and
+`evidence/windows/compare-cpu-128f-codes.json`.
+
+For production synthesis with a 128-frame maximum, both implementations stop
+before codec EOS at frame 54. All 864 valid codes match, and the 103,680-sample
+waveform differs by at most one PCM LSB, with 103,372 identical samples. See
+`evidence/windows/compare-cpu-eos-54f.json`.
+
+An adversarial rerun also found that PyTorch CPU and PyTorch CUDA first choose
+different greedy tokens at frame 6, codebook 11. CPU selects token `1628` with
+a margin of about `0.01893`; CUDA selects token `315` with a margin of about
+`0.00639`. ncnn matches the CPU logits and all 25 CPU-reference frames. This is
+why `device=cpu` is pinned in the strict contract instead of treating CUDA as
+an interchangeable reference backend. See `docs/parity-contract.md`.
+
+```bash
+python models/qwen3-tts/compare.py \
+  --reference-codes models/qwen3-tts/testdata/pytorch-cpu-exact-25f-codes-i32.bin \
+  --reference-wav models/qwen3-tts/testdata/pytorch-cpu-exact-25f.wav \
+  --ncnn-codes models/qwen3-tts/testdata/ncnn-windows-exact-25f-codes-i32.bin \
+  --ncnn-wav models/qwen3-tts/testdata/ncnn-windows-exact-25f.wav
+```
+
+Use `--codes-only` to skip the decoder during diagnostics. `--ignore-eos` is
+accepted only together with `--codes-only`; its output may contain special
+Talker tokens and must never be decoded as audio.
 
 ## Evidence
 

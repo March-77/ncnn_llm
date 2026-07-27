@@ -18,6 +18,8 @@ public:
         int codepred_fp16_mode = 0;
         int decoder_chunk_frames = 325;
         int decoder_context_frames = 25;
+        int codec_eos_token_id = 2150;
+        bool ignore_eos = false;
     };
 
     struct TalkerFiles {

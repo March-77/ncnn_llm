@@ -8,7 +8,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
+import shutil
+import time
 import urllib.request
 import zipfile
 
@@ -55,7 +56,29 @@ def verify(manifest: dict, root: Path) -> list[dict]:
     return results
 
 
-def download(manifest: dict, root: Path) -> None:
+def _download_once(url: str, partial: Path, expected_size: int | None) -> None:
+    offset = partial.stat().st_size if partial.is_file() else 0
+    if expected_size is not None and offset > expected_size:
+        partial.unlink()
+        offset = 0
+
+    headers = {"User-Agent": "qwen3-tts-ncnn-assets/1"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=60) as response:
+        status = getattr(response, "status", 200)
+        append = offset > 0 and status == 206
+        mode = "ab" if append else "wb"
+        if offset and not append:
+            print(f"server ignored Range for {partial.name}; restarting file")
+        with partial.open(mode) as stream:
+            shutil.copyfileobj(response, stream, length=1024 * 1024)
+
+
+def download(manifest: dict, root: Path, retries: int = 5) -> None:
+    if retries <= 0:
+        raise ValueError("retries must be positive")
     root.mkdir(parents=True, exist_ok=True)
     for item in manifest["files"]:
         target = safe_path(root, item["path"])
@@ -67,24 +90,41 @@ def download(manifest: dict, root: Path) -> None:
             raise RuntimeError(f"no download URL for {item['path']}")
         target.parent.mkdir(parents=True, exist_ok=True)
         error = None
+        partial = target.with_name(target.name + ".part")
         for url in urls:
-            try:
-                with tempfile.NamedTemporaryFile(delete=False, dir=target.parent) as tmp:
-                    temporary = Path(tmp.name)
+            for attempt in range(1, retries + 1):
                 try:
-                    print(f"downloading {item['path']} from {url}")
-                    urllib.request.urlretrieve(url, temporary)
-                    if sha256(temporary) != item["sha256"].lower():
+                    offset = partial.stat().st_size if partial.is_file() else 0
+                    action = "resuming" if offset else "downloading"
+                    print(
+                        f"{action} {item['path']} from {url}"
+                        f" (attempt {attempt}/{retries}, offset={offset})",
+                        flush=True,
+                    )
+                    _download_once(url, partial, item.get("size"))
+                    size = partial.stat().st_size
+                    expected_size = item.get("size")
+                    if expected_size is not None and size != expected_size:
+                        raise RuntimeError(
+                            f"incomplete download: got {size}, expected {expected_size}"
+                        )
+                    if sha256(partial) != item["sha256"].lower():
+                        partial.unlink(missing_ok=True)
                         raise RuntimeError("SHA-256 mismatch")
-                    if item.get("size") is not None and temporary.stat().st_size != item["size"]:
-                        raise RuntimeError("size mismatch")
-                    os.replace(temporary, target)
+                    os.replace(partial, target)
                     error = None
                     break
-                finally:
-                    temporary.unlink(missing_ok=True)
-            except Exception as exc:  # try mirrors in declared order
-                error = exc
+                except Exception as exc:
+                    error = exc
+                    if attempt < retries:
+                        delay = min(2 ** (attempt - 1), 8)
+                        print(
+                            f"retrying {item['path']} in {delay}s after: {exc}",
+                            flush=True,
+                        )
+                        time.sleep(delay)
+            if error is None:
+                break
         if error is not None:
             raise RuntimeError(f"failed to download {item['path']}: {error}")
 
@@ -100,7 +140,10 @@ def package(manifest: dict, root: Path, output: Path) -> None:
             info = zipfile.ZipInfo(item["path"], date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, source.read_bytes())
+            # Stream multi-gigabyte model weights instead of materializing each
+            # file in memory. ZipInfo keeps timestamps and permissions stable.
+            with source.open("rb") as input_stream, archive.open(info, "w") as output_stream:
+                shutil.copyfileobj(input_stream, output_stream, length=1024 * 1024)
 
 
 def main() -> int:
@@ -110,12 +153,14 @@ def main() -> int:
         command = subparsers.add_parser(name)
         command.add_argument("--manifest", type=Path, required=True)
         command.add_argument("--root", type=Path, required=True)
+        if name == "download":
+            command.add_argument("--retries", type=int, default=5)
         if name == "package":
             command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     manifest = load_manifest(args.manifest)
     if args.command == "download":
-        download(manifest, args.root)
+        download(manifest, args.root, retries=args.retries)
     elif args.command == "verify":
         results = verify(manifest, args.root)
         print(json.dumps({"files": results}, indent=2, ensure_ascii=False))

@@ -15,6 +15,7 @@ static bool read_file(const std::string& path, std::vector<char>& data)
     if (!ifs) return false;
     ifs.seekg(0, std::ios::end);
     const std::streamoff size = ifs.tellg();
+    if (size < 0) return false;
     ifs.seekg(0, std::ios::beg);
     data.resize((size_t)size);
     if (size > 0) ifs.read(data.data(), size);
@@ -30,6 +31,12 @@ static bool profile_enabled()
 static bool codepred_step_profile_enabled()
 {
     const char* p = std::getenv("QWEN3_TTS_CODEPRED_STEP_PROFILE");
+    return p && p[0] && p[0] != '0';
+}
+
+static bool decision_trace_enabled()
+{
+    const char* p = std::getenv("QWEN3_TTS_DECISION_TRACE");
     return p && p[0] && p[0] != '0';
 }
 
@@ -217,10 +224,58 @@ static int argmax_mat(const ncnn::Mat& m, int width)
     return best;
 }
 
-static int argmax_head(const float* hidden, const std::vector<float>& head, int vocab, int dim)
+static void print_decision(int frame,
+                           int codebook,
+                           const std::array<int, 5>& ids,
+                           const std::array<float, 5>& values)
+{
+    std::fprintf(stderr,
+                 "[qwen3_tts_decision] frame=%d codebook=%d token=%d "
+                 "top_ids=%d,%d,%d,%d,%d top_logits=%.9g,%.9g,%.9g,%.9g,%.9g margin=%.9g\n",
+                 frame, codebook, ids[0],
+                 ids[0], ids[1], ids[2], ids[3], ids[4],
+                 values[0], values[1], values[2], values[3], values[4],
+                 values[0] - values[1]);
+}
+
+static void trace_decision(int frame, int codebook, const ncnn::Mat& logits, int width)
+{
+    if (!decision_trace_enabled() || logits.empty() || (int)logits.total() < width) return;
+    const float* p = (const float*)logits.data;
+    std::array<int, 5> ids = {-1, -1, -1, -1, -1};
+    std::array<float, 5> values = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    for (int id = 0; id < width; id++)
+    {
+        for (int rank = 0; rank < 5; rank++)
+        {
+            if (p[id] > values[rank])
+            {
+                for (int tail = 4; tail > rank; tail--)
+                {
+                    values[tail] = values[tail - 1];
+                    ids[tail] = ids[tail - 1];
+                }
+                values[rank] = p[id];
+                ids[rank] = id;
+                break;
+            }
+        }
+    }
+    print_decision(frame, codebook, ids, values);
+}
+
+static int argmax_head(const float* hidden,
+                       const std::vector<float>& head,
+                       int vocab,
+                       int dim,
+                       int frame = -1,
+                       int codebook = -1)
 {
     int best = 0;
     float bestv = -3.4e38f;
+    const bool trace = decision_trace_enabled() && frame >= 0 && codebook >= 0;
+    std::array<int, 5> ids = {-1, -1, -1, -1, -1};
+    std::array<float, 5> values = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
     for (int v = 0; v < vocab; v++)
     {
         const float* w = head.data() + (size_t)v * dim;
@@ -243,7 +298,25 @@ static int argmax_head(const float* hidden, const std::vector<float>& head, int 
             bestv = fv;
             best = v;
         }
+        if (trace)
+        {
+            for (int rank = 0; rank < 5; rank++)
+            {
+                if (fv > values[rank])
+                {
+                    for (int tail = 4; tail > rank; tail--)
+                    {
+                        values[tail] = values[tail - 1];
+                        ids[tail] = ids[tail - 1];
+                    }
+                    values[rank] = fv;
+                    ids[rank] = v;
+                    break;
+                }
+            }
+        }
     }
+    if (trace) print_decision(frame, codebook, ids, values);
     return best;
 }
 
@@ -546,6 +619,7 @@ static std::vector<int32_t> run_code_predictor_runtime(const std::string& body_d
                                                        const float* talker_hidden,
                                                        int first_code,
                                                        int threads,
+                                                       int frame,
                                                        RuntimeProfile* profile = nullptr)
 {
     constexpr int dim = 1024;
@@ -578,7 +652,7 @@ static std::vector<int32_t> run_code_predictor_runtime(const std::string& body_d
 
         const double head_t0 = profile ? now_ms() : 0.0;
         const float* hp = (const float*)hidden.data + (size_t)(seq_len - 1) * dim;
-        const int tok = argmax_head(hp, heads[step], vocab, dim);
+        const int tok = argmax_head(hp, heads[step], vocab, dim, frame, step + 1);
         if (profile)
         {
             profile->codepred_head_ms += now_ms() - head_t0;
@@ -597,6 +671,7 @@ static std::vector<int32_t> run_code_predictor_kv_runtime(const std::shared_ptr<
                                                           const std::vector<float>& talker_codec_embedding,
                                                           const float* talker_hidden,
                                                           int first_code,
+                                                          int frame,
                                                           RuntimeProfile* profile = nullptr)
 {
     constexpr int dim = 1024;
@@ -636,6 +711,7 @@ static std::vector<int32_t> run_code_predictor_kv_runtime(const std::shared_ptr<
         }
     }
     int tok = argmax_mat(logits, 2048);
+    trace_decision(frame, 1, logits, 2048);
     out.push_back(tok);
 
     for (int step = 1; step <= 14; step++)
@@ -674,6 +750,7 @@ static std::vector<int32_t> run_code_predictor_kv_runtime(const std::shared_ptr<
             profile->codepred_steps++;
         }
         tok = argmax_mat(logits, 2048);
+        trace_decision(frame, step + 1, logits, 2048);
         out.push_back(tok);
     }
 
@@ -697,6 +774,7 @@ static std::vector<int32_t> run_code_predictor_kv_shared_runtime(const std::shar
                                                                  const std::vector<float>& talker_codec_embedding,
                                                                  const float* talker_hidden,
                                                                  int first_code,
+                                                                 int frame,
                                                                  RuntimeProfile* profile = nullptr)
 {
     constexpr int dim = 1024;
@@ -748,6 +826,7 @@ static std::vector<int32_t> run_code_predictor_kv_shared_runtime(const std::shar
         }
     }
     int tok = argmax_mat(logits, 2048);
+    trace_decision(frame, 1, logits, 2048);
     out.push_back(tok);
 
     for (int step = 1; step <= 14; step++)
@@ -787,6 +866,7 @@ static std::vector<int32_t> run_code_predictor_kv_shared_runtime(const std::shar
             }
         }
         tok = argmax_mat(logits, 2048);
+        trace_decision(frame, step + 1, logits, 2048);
         out.push_back(tok);
     }
 
@@ -805,11 +885,38 @@ static std::vector<int32_t> run_code_predictor_kv_shared_runtime(const std::shar
 
 std::vector<float> Qwen3TTSNcnn::codes_to_hidden(const std::vector<int32_t>& codes, int frames) const
 {
-    constexpr int vocab = 2048;
     constexpr int emb = 256;
     constexpr int h = 512;
     constexpr int ksize = 3;
-    (void)vocab;
+
+    if (!ok_ || frames <= 0 || codes.size() != (size_t)frames * codebooks)
+    {
+        std::fprintf(stderr, "bad audio code shape: frames=%d codes=%zu expected=%zu\n",
+                     frames, codes.size(), frames > 0 ? (size_t)frames * codebooks : 0);
+        return {};
+    }
+    const size_t first_vocab = first_emb_.size() / emb;
+    for (int t = 0; t < frames; t++)
+    {
+        const int32_t first_id = codes[(size_t)t * codebooks];
+        if (first_id < 0 || (size_t)first_id >= first_vocab)
+        {
+            std::fprintf(stderr, "audio code out of range: frame=%d codebook=0 id=%d vocab=%zu\n",
+                         t, first_id, first_vocab);
+            return {};
+        }
+        for (int q = 1; q < codebooks; q++)
+        {
+            const int32_t id = codes[(size_t)t * codebooks + q];
+            const size_t vocab = rest_emb_[q - 1].size() / emb;
+            if (id < 0 || (size_t)id >= vocab)
+            {
+                std::fprintf(stderr, "audio code out of range: frame=%d codebook=%d id=%d vocab=%zu\n",
+                             t, q, id, vocab);
+                return {};
+            }
+        }
+    }
 
     std::vector<float> quant((size_t)frames * h);
 #pragma omp parallel for num_threads(opt_.num_threads)
@@ -914,9 +1021,23 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
     generated.reserve((size_t)frames * codebooks);
     ncnn::Mat hidden_last;
     int main_code = argmax_mat(logits.row_range(prefill_len - 1, 1), 3072);
+    trace_decision(0, 0, logits.row_range(prefill_len - 1, 1), 3072);
 
     for (int frame = 0; frame < frames; frame++)
     {
+        if (main_code == opt_.codec_eos_token_id && !opt_.ignore_eos)
+        {
+            std::fprintf(stderr, "codec eos at frame=%d token=%d\n", frame, main_code);
+            break;
+        }
+        const int talker_vocab = (int)talker_codec_embedding_.size() / hidden_dim;
+        constexpr int audio_vocab = 2048;
+        const int allowed_vocab = opt_.ignore_eos ? talker_vocab : audio_vocab;
+        if (main_code < 0 || main_code >= allowed_vocab)
+        {
+            std::fprintf(stderr, "talker code out of audio range at frame=%d token=%d\n", frame, main_code);
+            return {};
+        }
         if (frame == 0)
         {
             hidden_last = prefill_hidden.row_range(prefill_len - 1, 1).clone();
@@ -930,6 +1051,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
                                                    talker_codec_embedding_,
                                                    (const float*)hidden_last.data,
                                                    main_code,
+                                                   frame,
                                                    prof)
             : codepred_kv_ok_
             ? run_code_predictor_kv_runtime(codepred_kv_prefill_net_,
@@ -938,6 +1060,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
                                             talker_codec_embedding_,
                                             (const float*)hidden_last.data,
                                             main_code,
+                                            frame,
                                             prof)
             : run_code_predictor_runtime(talker_files_.codepred_body_dir,
                                          codepred_body_nets_,
@@ -949,6 +1072,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
                                          (const float*)hidden_last.data,
                                          main_code,
                                          opt_.num_threads,
+                                         frame,
                                          prof);
         if (rest.size() != 15) return {};
         generated.push_back(main_code);
@@ -1004,6 +1128,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes(const std::string& prefill_emb
         }
         hidden_last = decode_hidden.clone();
         main_code = argmax_mat(decode_logits, 3072);
+        trace_decision(frame + 1, 0, decode_logits, 3072);
     }
 
     if (prof)
@@ -1064,9 +1189,23 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
     generated.reserve((size_t)frames * codebooks);
     ncnn::Mat hidden_last;
     int main_code = argmax_mat(logits.row_range(prefill_len - 1, 1), 3072);
+    trace_decision(0, 0, logits.row_range(prefill_len - 1, 1), 3072);
 
     for (int frame = 0; frame < frames; frame++)
     {
+        if (main_code == opt_.codec_eos_token_id && !opt_.ignore_eos)
+        {
+            std::fprintf(stderr, "codec eos at frame=%d token=%d\n", frame, main_code);
+            break;
+        }
+        const int talker_vocab = (int)talker_codec_embedding_.size() / hidden_dim;
+        constexpr int audio_vocab = 2048;
+        const int allowed_vocab = opt_.ignore_eos ? talker_vocab : audio_vocab;
+        if (main_code < 0 || main_code >= allowed_vocab)
+        {
+            std::fprintf(stderr, "talker code out of audio range at frame=%d token=%d\n", frame, main_code);
+            return {};
+        }
         if (frame == 0)
         {
             hidden_last = prefill_hidden.row_range(prefill_len - 1, 1).clone();
@@ -1080,6 +1219,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
                                                    talker_codec_embedding_,
                                                    (const float*)hidden_last.data,
                                                    main_code,
+                                                   frame,
                                                    prof)
             : codepred_kv_ok_
             ? run_code_predictor_kv_runtime(codepred_kv_prefill_net_,
@@ -1088,6 +1228,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
                                             talker_codec_embedding_,
                                             (const float*)hidden_last.data,
                                             main_code,
+                                            frame,
                                             prof)
             : run_code_predictor_runtime(talker_files_.codepred_body_dir,
                                          codepred_body_nets_,
@@ -1099,6 +1240,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
                                          (const float*)hidden_last.data,
                                          main_code,
                                          opt_.num_threads,
+                                         frame,
                                          prof);
         if (rest.size() != 15) return {};
         generated.push_back(main_code);
@@ -1154,6 +1296,7 @@ std::vector<int32_t> Qwen3TTSNcnn::generate_codes_from_prompt(const ncnn::Mat& p
         }
         hidden_last = decode_hidden.clone();
         main_code = argmax_mat(decode_logits, 3072);
+        trace_decision(frame + 1, 0, decode_logits, 3072);
     }
 
     if (prof)
@@ -1179,8 +1322,10 @@ std::vector<float> Qwen3TTSNcnn::decode_hidden_chunk(const std::vector<float>& h
                                                      int current_frames) const
 {
     if (!ok_ || context_frames < 0 || current_frames <= 0 ||
+        hidden_frames <= 0 ||
         context_frames + current_frames > opt_.decoder_chunk_frames ||
-        hidden_frames < context_frames + current_frames)
+        hidden_frames < context_frames + current_frames ||
+        hidden.size() < (size_t)hidden_frames * hidden_dim)
     {
         return {};
     }

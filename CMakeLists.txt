@@ -55,6 +55,7 @@ if(NCNN_LLM_FETCH_DEPS AND (NOT TARGET ncnn OR NOT TARGET nlohmann_json::nlohman
             nlohmann_json
             URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
             URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         )
         FetchContent_MakeAvailable(nlohmann_json)
     endif()
@@ -187,6 +188,60 @@ if(NCNN_LLM_BUILD_TESTS)
             set_tests_properties(ncnn_llm_tool_tests PROPERTIES
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             )
+
+            add_test(
+                NAME qwen3_tts_pytorch_fixture
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/compare.py"
+                    --reference-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-exact-2f-codes-i32.bin"
+                    --reference-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-exact-2f.wav"
+                    --ncnn-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-2f-codes-i32.bin"
+                    --ncnn-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-2f.wav"
+                    --max-pcm-lsb 1
+            )
+
+            add_test(
+                NAME qwen3_tts_cross_platform_fixture
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/compare.py"
+                    --reference-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-wsl-exact-2f-codes-i32.bin"
+                    --reference-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-wsl-exact-2f.wav"
+                    --ncnn-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-2f-codes-i32.bin"
+                    --ncnn-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-2f.wav"
+                    --max-pcm-lsb 0
+            )
+
+            add_test(
+                NAME qwen3_tts_pytorch_cpu_25f_fixture
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/compare.py"
+                    --reference-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-cpu-exact-25f-codes-i32.bin"
+                    --reference-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-cpu-exact-25f.wav"
+                    --ncnn-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-25f-codes-i32.bin"
+                    --ncnn-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-25f.wav"
+                    --max-pcm-lsb 1
+            )
+
+            add_test(
+                NAME qwen3_tts_pytorch_cpu_eos_54f_fixture
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/compare.py"
+                    --reference-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-cpu-eos-54f-codes-i32.bin"
+                    --reference-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-cpu-eos-54f.wav"
+                    --ncnn-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-eos-54f-codes-i32.bin"
+                    --ncnn-wav "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-eos-54f.wav"
+                    --max-pcm-lsb 1
+            )
+
+            foreach(qwen3_tts_frames IN ITEMS 64 128)
+                add_test(
+                    NAME qwen3_tts_pytorch_cpu_${qwen3_tts_frames}f_codes
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/compare.py"
+                        --reference-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/pytorch-cpu-exact-${qwen3_tts_frames}f-codes-i32.bin"
+                        --ncnn-codes "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3-tts/testdata/ncnn-windows-exact-${qwen3_tts_frames}f-codes-i32.bin"
+                )
+            endforeach()
         endif()
     endif()
 endif()

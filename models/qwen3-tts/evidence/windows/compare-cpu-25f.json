@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "codes": {
+    "reference_count": 400,
+    "actual_count": 400,
+    "codebooks": 16,
+    "complete_reference_frames": 25,
+    "complete_actual_frames": 25,
+    "exact": true,
+    "exact_prefix_codes": 400,
+    "exact_prefix_frames": 25,
+    "first_divergence": null,
+    "mismatches_by_codebook": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "reference_sha256": "d4ced7bc4b69e64ecda3666da8e624d0d4c53626ea6a917eaa0d1a2fa901bb81",
+    "ncnn_sha256": "d4ced7bc4b69e64ecda3666da8e624d0d4c53626ea6a917eaa0d1a2fa901bb81"
+  },
+  "audio": {
+    "sample_rate": 24000,
+    "samples": 48000,
+    "shape_equal": true,
+    "max_pcm_lsb": 1,
+    "max_pcm_lsb_allowed": 1,
+    "equal_samples": 47859,
+    "reference_sha256": "3653a57435dfb827259511586091d3c244a6cc4cff920a032d4c798a5788aaf8",
+    "ncnn_sha256": "225290ef342ae873d4f7364723a40bc60f5d066709dc6643d89a517cf768a0e8"
+  },
+  "passed": true
+}

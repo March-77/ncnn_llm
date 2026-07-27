@@ -50,6 +50,7 @@ struct ModelJson {
     int decoder_chunk_frames = 325;
     int decoder_context_frames = 25;
     int sample_rate = 24000;
+    int codec_eos_token_id = 2150;
 };
 
 static bool read_text(const std::string& path, std::string& out)
@@ -86,11 +87,26 @@ static bool load_model_json(const std::string& path, ModelJson& cfg)
     }
 
     const std::filesystem::path base = std::filesystem::absolute(path).parent_path();
+    bool invalid_asset = false;
     auto asset = [&](const char* key) {
         const std::string value = root.value(key, std::string());
         if (value.empty()) return value;
         const std::filesystem::path candidate(value);
-        return (candidate.is_absolute() ? candidate : base / candidate).lexically_normal().string();
+        if (candidate.is_absolute())
+        {
+            std::fprintf(stderr, "model asset %s must be relative: %s\n", key, value.c_str());
+            invalid_asset = true;
+            return std::string();
+        }
+        const std::filesystem::path resolved = (base / candidate).lexically_normal();
+        const std::filesystem::path relative = resolved.lexically_relative(base);
+        if (relative.empty() || *relative.begin() == "..")
+        {
+            std::fprintf(stderr, "model asset %s escapes package root: %s\n", key, value.c_str());
+            invalid_asset = true;
+            return std::string();
+        }
+        return resolved.string();
     };
 
     cfg.front_weights_dir = asset("front_weights_dir");
@@ -115,7 +131,30 @@ static bool load_model_json(const std::string& path, ModelJson& cfg)
     cfg.decoder_chunk_frames = root.value("decoder_chunk_frames", 325);
     cfg.decoder_context_frames = root.value("decoder_context_frames", 25);
     cfg.sample_rate = root.value("sample_rate", 24000);
-    return !cfg.front_weights_dir.empty() && !cfg.decoder_param.empty() && !cfg.talker_prefill_param.empty();
+    cfg.codec_eos_token_id = root.value("codec_eos_token_id", 2150);
+    if (invalid_asset ||
+        cfg.front_weights_dir.empty() ||
+        cfg.decoder_param.empty() ||
+        cfg.decoder_bin.empty() ||
+        cfg.talker_prefill_param.empty() ||
+        cfg.talker_decode_param.empty() ||
+        cfg.talker_bin.empty() ||
+        cfg.codepred_weights_dir.empty() ||
+        cfg.tts_pad_embed.empty())
+    {
+        return false;
+    }
+    if (cfg.decoder_chunk_frames <= 0 ||
+        cfg.decoder_context_frames < 0 ||
+        cfg.decoder_context_frames >= cfg.decoder_chunk_frames ||
+        cfg.sample_rate <= 0 ||
+        cfg.codec_eos_token_id < 0 ||
+        cfg.codec_eos_token_id >= 3072)
+    {
+        std::fprintf(stderr, "invalid numeric model configuration in %s\n", path.c_str());
+        return false;
+    }
+    return true;
 }
 
 static bool write_codes(const std::string& path, const std::vector<int32_t>& data)
@@ -177,6 +216,8 @@ struct CliArgs {
     int frames = 25;
     int threads = 4;
     bool use_vulkan = false;
+    bool codes_only = false;
+    bool ignore_eos = false;
     bool legacy = false;
     bool show_help = false;
 };
@@ -197,13 +238,14 @@ static void print_usage(const char* argv0)
 {
     std::fprintf(stderr,
                  "Usage:\n"
-                 "  %s --model <model_dir|model.json> --frames <n> --out <out.wav> [--codes <out_i32|->] [--threads <n>] [--vulkan]\n"
+                 "  %s --model <model_dir|model.json> --frames <n> [--out <out.wav>] [--codes <out_i32|->] [--codes-only] [--ignore-eos] [--threads <n>] [--vulkan]\n"
                  "  %s <model.json> <frames> <out.wav> <out_codes_i32|-> <threads> <use_vulkan>\n"
                  "\n"
                  "Staged frontend options accepted for ncnn_llm-style CLI compatibility:\n"
                  "  --text <text> --text-file <utf8.txt> --speaker <name> --language <name>\n"
                  "If model.json includes tokenizer/text_embed/codec_embed frontend nets, --text uses the C++ CustomVoice frontend.\n"
-                 "Otherwise the runtime uses the precomputed prefill assets from model.json.\n",
+                 "Otherwise the runtime uses the precomputed prefill assets from model.json.\n"
+                 "--ignore-eos requires --codes-only and is intended only for numerical diagnostics.\n",
                  argv0, argv0);
 }
 
@@ -267,6 +309,14 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
         {
             args.use_vulkan = true;
         }
+        else if (a == "--codes-only")
+        {
+            args.codes_only = true;
+        }
+        else if (a == "--ignore-eos")
+        {
+            args.ignore_eos = true;
+        }
         else if (a == "--no-vulkan")
         {
             args.use_vulkan = false;
@@ -307,7 +357,15 @@ static bool parse_cli(int argc, char** argv, CliArgs& args)
         }
     }
 
-    return !args.model.empty() && !args.out_wav.empty() && args.frames > 0;
+    if (args.ignore_eos && !args.codes_only)
+    {
+        std::fprintf(stderr, "--ignore-eos is a codes-only diagnostic and requires --codes-only\n");
+        return false;
+    }
+    return !args.model.empty() &&
+           (args.codes_only || !args.out_wav.empty()) &&
+           !args.out_codes.empty() &&
+           args.frames > 0;
 }
 
 int main(int argc, char** argv)
@@ -346,17 +404,6 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "failed to read text file %s\n", cli.text_file.c_str());
         return 1;
     }
-    if (cli.frames > cfg.decoder_chunk_frames)
-    {
-        std::fprintf(stderr,
-                     "requested frames=%d exceeds decoder_chunk_frames=%d in %s; "
-                     "use a larger decoder graph/package or request fewer frames\n",
-                     cli.frames,
-                     cfg.decoder_chunk_frames,
-                     model_json.c_str());
-        return 2;
-    }
-
     Qwen3TTSNcnn::Options opt;
     opt.num_threads = cli.threads;
     opt.decoder_num_threads = env_int("QWEN3_TTS_DECODER_THREADS", 0);
@@ -367,6 +414,8 @@ int main(int argc, char** argv)
     opt.codepred_fp16_mode = env_int("QWEN3_TTS_CODEPRED_FP16_MODE", 0);
     opt.decoder_chunk_frames = cfg.decoder_chunk_frames;
     opt.decoder_context_frames = cfg.decoder_context_frames;
+    opt.codec_eos_token_id = cfg.codec_eos_token_id;
+    opt.ignore_eos = cli.ignore_eos;
 
     const double construct_t0 = prof ? now_ms() : 0.0;
     Qwen3TTSNcnn tts(cfg.front_weights_dir, cfg.decoder_param, cfg.decoder_bin, opt);
@@ -420,14 +469,38 @@ int main(int argc, char** argv)
         codes = tts.generate_codes(cfg.prefill_embed, cfg.prefill_mask, cfg.prefill_cos, cfg.prefill_sin, frames);
         if (prof) std::fprintf(stderr, "[qwen3_tts_profile] generate_codes_ms=%.3f\n", now_ms() - gen_t0);
     }
-    if (codes.empty() || !write_codes(cli.out_codes, codes)) return 1;
+    if (codes.empty() || codes.size() % Qwen3TTSNcnn::codebooks != 0)
+    {
+        std::fprintf(stderr, "generation produced no complete codec frame\n");
+        return 1;
+    }
+    if (!write_codes(cli.out_codes, codes)) return 1;
+    const int actual_frames = (int)codes.size() / Qwen3TTSNcnn::codebooks;
+    if (cli.codes_only)
+    {
+        if (prof) std::fprintf(stderr, "[qwen3_tts_profile] total_ms=%.3f\n", now_ms() - total_t0);
+        std::printf("generated requested_frames=%d actual_frames=%d codes=%zu\n",
+                    frames, actual_frames, codes.size());
+        return 0;
+    }
+    if (actual_frames > cfg.decoder_chunk_frames)
+    {
+        std::fprintf(stderr,
+                     "generated frames=%d exceeds decoder_chunk_frames=%d in %s; "
+                     "use a larger decoder graph/package or --codes-only\n",
+                     actual_frames,
+                     cfg.decoder_chunk_frames,
+                     model_json.c_str());
+        return 2;
+    }
 
     const double wav_t0 = prof ? now_ms() : 0.0;
-    std::vector<float> wav = tts.codes_to_wav(codes, frames, 0, frames);
+    std::vector<float> wav = tts.codes_to_wav(codes, actual_frames, 0, actual_frames);
     if (prof) std::fprintf(stderr, "[qwen3_tts_profile] codes_to_wav_ms=%.3f\n", now_ms() - wav_t0);
     if (wav.empty() || !write_wav16(cli.out_wav, wav, cfg.sample_rate)) return 1;
     if (prof) std::fprintf(stderr, "[qwen3_tts_profile] total_ms=%.3f\n", now_ms() - total_t0);
 
-    std::printf("generated frames=%d wav_samples=%zu sample_rate=%d out=%s\n", frames, wav.size(), cfg.sample_rate, cli.out_wav.c_str());
+    std::printf("generated requested_frames=%d actual_frames=%d wav_samples=%zu sample_rate=%d out=%s\n",
+                frames, actual_frames, wav.size(), cfg.sample_rate, cli.out_wav.c_str());
     return 0;
 }
