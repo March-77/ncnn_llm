@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import wave
 
 
@@ -21,6 +23,13 @@ def load_tool(name: str):
 
 assets = load_tool("model_assets")
 compare = load_tool("compare_outputs")
+
+qwen_compare_spec = importlib.util.spec_from_file_location(
+    "qwen3_tts_compare", ROOT / "models" / "qwen3-tts" / "compare.py"
+)
+qwen_compare = importlib.util.module_from_spec(qwen_compare_spec)
+assert qwen_compare_spec.loader
+qwen_compare_spec.loader.exec_module(qwen_compare)
 
 
 class ToolTests(unittest.TestCase):
@@ -47,6 +56,40 @@ class ToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 assets.safe_path(Path(directory), "../outside")
+
+    def test_asset_download_resumes_partial_file(self):
+        class Response(io.BytesIO):
+            status = 206
+
+        with tempfile.TemporaryDirectory() as directory:
+            partial = Path(directory) / "weights.bin.part"
+            partial.write_bytes(b"abc")
+            with mock.patch.object(
+                assets.urllib.request,
+                "urlopen",
+                return_value=Response(b"def"),
+            ) as open_mock:
+                assets._download_once("https://example.invalid/weights.bin", partial, 6)
+            self.assertEqual(partial.read_bytes(), b"abcdef")
+            self.assertEqual(
+                open_mock.call_args.args[0].headers["Range"],
+                "bytes=3-",
+            )
+
+    def test_asset_download_restarts_when_range_is_ignored(self):
+        class Response(io.BytesIO):
+            status = 200
+
+        with tempfile.TemporaryDirectory() as directory:
+            partial = Path(directory) / "weights.bin.part"
+            partial.write_bytes(b"stale")
+            with mock.patch.object(
+                assets.urllib.request,
+                "urlopen",
+                return_value=Response(b"fresh"),
+            ):
+                assets._download_once("https://example.invalid/weights.bin", partial, 5)
+            self.assertEqual(partial.read_bytes(), b"fresh")
 
     def test_text_and_token_exactness(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,6 +121,30 @@ class ToolTests(unittest.TestCase):
                 stream.setframerate(24000)
                 stream.writeframes(b"\x01\x00\x03\x00")
             self.assertFalse(compare.wav_result(*paths)["exact"])
+
+    def test_qwen_code_divergence_reports_frame_and_codebook(self):
+        reference = tuple(range(48))
+        actual = list(reference)
+        actual[37] = -1
+        result = qwen_compare.code_result(reference, tuple(actual), codebooks=16)
+        self.assertFalse(result["exact"])
+        self.assertEqual(result["exact_prefix_frames"], 2)
+        self.assertEqual(
+            result["first_divergence"],
+            {
+                "flat_index": 37,
+                "frame": 2,
+                "codebook": 5,
+                "reference": 37,
+                "actual": -1,
+            },
+        )
+        self.assertEqual(result["mismatches_by_codebook"][5], 1)
+
+    def test_qwen_code_divergence_reports_truncation(self):
+        result = qwen_compare.code_result(tuple(range(32)), tuple(range(16)), codebooks=16)
+        self.assertEqual(result["first_divergence"]["frame"], 1)
+        self.assertIsNone(result["first_divergence"]["actual"])
 
 
 if __name__ == "__main__":

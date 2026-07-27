@@ -1,0 +1,17 @@
+Qwen3-TTS ncnn runtime
+Copyright 2026 the ncnn_llm contributors
+
+This product includes software developed by the Tencent ncnn project
+(https://github.com/Tencent/ncnn), licensed under the BSD 3-Clause License.
+
+The Qwen3-TTS runtime and export research preserve Apache-2.0 code previously
+validated in LudovicoYIN/Qwen3-TTS-ncnn revision
+9bc18b5794e7648a7a410abac457d3d9f045f4b8.
+
+The Qwen byte-level BPE implementation adapts work from
+mingshi2333/Qwen3-TTS-ncnn under the Apache License 2.0.
+
+The model architecture and PyTorch reference implementation come from
+QwenLM/Qwen3-TTS. The exact source revision and model checkpoint revision are
+recorded in models/qwen3-tts/checkpoint.json and
+models/qwen3-tts/PROVENANCE.md.

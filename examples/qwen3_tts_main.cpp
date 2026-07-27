@@ -86,11 +86,26 @@ static bool load_model_json(const std::string& path, ModelJson& cfg)
     }
 
     const std::filesystem::path base = std::filesystem::absolute(path).parent_path();
+    bool invalid_asset = false;
     auto asset = [&](const char* key) {
         const std::string value = root.value(key, std::string());
         if (value.empty()) return value;
         const std::filesystem::path candidate(value);
-        return (candidate.is_absolute() ? candidate : base / candidate).lexically_normal().string();
+        if (candidate.is_absolute())
+        {
+            std::fprintf(stderr, "model asset %s must be relative: %s\n", key, value.c_str());
+            invalid_asset = true;
+            return std::string();
+        }
+        const std::filesystem::path resolved = (base / candidate).lexically_normal();
+        const std::filesystem::path relative = resolved.lexically_relative(base);
+        if (relative.empty() || *relative.begin() == "..")
+        {
+            std::fprintf(stderr, "model asset %s escapes package root: %s\n", key, value.c_str());
+            invalid_asset = true;
+            return std::string();
+        }
+        return resolved.string();
     };
 
     cfg.front_weights_dir = asset("front_weights_dir");
@@ -115,7 +130,27 @@ static bool load_model_json(const std::string& path, ModelJson& cfg)
     cfg.decoder_chunk_frames = root.value("decoder_chunk_frames", 325);
     cfg.decoder_context_frames = root.value("decoder_context_frames", 25);
     cfg.sample_rate = root.value("sample_rate", 24000);
-    return !cfg.front_weights_dir.empty() && !cfg.decoder_param.empty() && !cfg.talker_prefill_param.empty();
+    if (invalid_asset ||
+        cfg.front_weights_dir.empty() ||
+        cfg.decoder_param.empty() ||
+        cfg.decoder_bin.empty() ||
+        cfg.talker_prefill_param.empty() ||
+        cfg.talker_decode_param.empty() ||
+        cfg.talker_bin.empty() ||
+        cfg.codepred_weights_dir.empty() ||
+        cfg.tts_pad_embed.empty())
+    {
+        return false;
+    }
+    if (cfg.decoder_chunk_frames <= 0 ||
+        cfg.decoder_context_frames < 0 ||
+        cfg.decoder_context_frames >= cfg.decoder_chunk_frames ||
+        cfg.sample_rate <= 0)
+    {
+        std::fprintf(stderr, "invalid numeric model configuration in %s\n", path.c_str());
+        return false;
+    }
+    return true;
 }
 
 static bool write_codes(const std::string& path, const std::vector<int32_t>& data)

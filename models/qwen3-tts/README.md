@@ -66,10 +66,13 @@ python models/qwen3-tts/compare.py \
   --ncnn-wav models/qwen3-tts/testdata/ncnn-wsl-exact-2f.wav
 ```
 
-The 25-frame stress run is retained in the evidence logs.  It is not presented
-as strict parity: autoregressive floating-point differences first change a
-greedy branch at frame 6.  The two-frame fixture is the pinned exact regression
-case required for review, while longer synthesis remains fully functional.
+The conversion log records creation of a 25-frame PyTorch reference, but the
+corresponding 25-frame codes and WAV were not committed with the original
+evidence bundle.  An earlier run reported that autoregressive floating-point
+differences first changed a greedy branch at frame 6.  That observation must be
+reproduced with retained artifacts before it is treated as current evidence.
+The committed two-frame fixture is therefore the strict regression case; it
+does not establish long-sequence parity.  See `docs/parity-contract.md`.
 
 ## Evidence
 

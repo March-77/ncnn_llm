@@ -15,6 +15,7 @@ static bool read_file(const std::string& path, std::vector<char>& data)
     if (!ifs) return false;
     ifs.seekg(0, std::ios::end);
     const std::streamoff size = ifs.tellg();
+    if (size < 0) return false;
     ifs.seekg(0, std::ios::beg);
     data.resize((size_t)size);
     if (size > 0) ifs.read(data.data(), size);
@@ -805,11 +806,38 @@ static std::vector<int32_t> run_code_predictor_kv_shared_runtime(const std::shar
 
 std::vector<float> Qwen3TTSNcnn::codes_to_hidden(const std::vector<int32_t>& codes, int frames) const
 {
-    constexpr int vocab = 2048;
     constexpr int emb = 256;
     constexpr int h = 512;
     constexpr int ksize = 3;
-    (void)vocab;
+
+    if (!ok_ || frames <= 0 || codes.size() != (size_t)frames * codebooks)
+    {
+        std::fprintf(stderr, "bad audio code shape: frames=%d codes=%zu expected=%zu\n",
+                     frames, codes.size(), frames > 0 ? (size_t)frames * codebooks : 0);
+        return {};
+    }
+    const size_t first_vocab = first_emb_.size() / emb;
+    for (int t = 0; t < frames; t++)
+    {
+        const int32_t first_id = codes[(size_t)t * codebooks];
+        if (first_id < 0 || (size_t)first_id >= first_vocab)
+        {
+            std::fprintf(stderr, "audio code out of range: frame=%d codebook=0 id=%d vocab=%zu\n",
+                         t, first_id, first_vocab);
+            return {};
+        }
+        for (int q = 1; q < codebooks; q++)
+        {
+            const int32_t id = codes[(size_t)t * codebooks + q];
+            const size_t vocab = rest_emb_[q - 1].size() / emb;
+            if (id < 0 || (size_t)id >= vocab)
+            {
+                std::fprintf(stderr, "audio code out of range: frame=%d codebook=%d id=%d vocab=%zu\n",
+                             t, q, id, vocab);
+                return {};
+            }
+        }
+    }
 
     std::vector<float> quant((size_t)frames * h);
 #pragma omp parallel for num_threads(opt_.num_threads)
@@ -1179,8 +1207,10 @@ std::vector<float> Qwen3TTSNcnn::decode_hidden_chunk(const std::vector<float>& h
                                                      int current_frames) const
 {
     if (!ok_ || context_frames < 0 || current_frames <= 0 ||
+        hidden_frames <= 0 ||
         context_frames + current_frames > opt_.decoder_chunk_frames ||
-        hidden_frames < context_frames + current_frames)
+        hidden_frames < context_frames + current_frames ||
+        hidden.size() < (size_t)hidden_frames * hidden_dim)
     {
         return {};
     }
